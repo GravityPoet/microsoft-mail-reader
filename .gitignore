@@ -1,0 +1,10 @@
+.env
+.ms-mail-token-cache.json
+*.pyc
+__pycache__/
+.venv-build/
+build/
+dist/
+native-build/
+dist-native/
+.DS_Store

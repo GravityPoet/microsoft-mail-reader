@@ -1,0 +1,150 @@
+# Microsoft Mail Reader
+
+Microsoft Mail Reader is a local-only Microsoft Graph mailbox reader. It can run as a native macOS SwiftUI app, a Python CLI, or an optional local web UI.
+
+The app only reads mail through Microsoft Graph delegated `Mail.Read`. It does not send mail, delete messages, or mark messages as read.
+
+## Features
+
+- Native macOS SwiftUI app window.
+- Python CLI for scripted reads.
+- Optional local web UI bound to `127.0.0.1`.
+- Reads inbox or another Graph mail folder.
+- Supports unread-only reads, body previews, full text body reads, pagination, and JSON output.
+- Stores refresh token cache locally with `0600` permissions.
+
+## Requirements
+
+Native macOS app:
+
+- macOS with Xcode command line tools.
+- `swiftc` available through `xcrun`.
+
+Python CLI / local web UI:
+
+- Python 3.11 or newer.
+- No third-party Python runtime dependencies.
+
+Microsoft account setup:
+
+- A Microsoft Entra / Azure app client id.
+- A refresh token already authorized for delegated Microsoft Graph `Mail.Read`.
+
+## Configuration
+
+Copy the template:
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+Edit `.env`:
+
+- `MS_CLIENT_ID`: Microsoft Entra / Azure app client id.
+- `MS_REFRESH_TOKEN`: refresh token with delegated `Mail.Read` consent.
+- `MS_TENANT`: usually `common`; personal-only accounts may use `consumers`.
+- `MS_SCOPE`: default is `https://graph.microsoft.com/Mail.Read`.
+- `MS_CLIENT_SECRET`: optional; only needed for confidential web apps.
+
+Do not commit `.env` or `.ms-mail-token-cache.json`.
+
+## Native macOS App
+
+Build and install:
+
+```bash
+./build_macos_app.sh
+```
+
+Build without installing to `/Applications`:
+
+```bash
+INSTALL_APP=0 ./build_macos_app.sh
+```
+
+Generated app:
+
+```text
+dist-native/Microsoft Mail Reader.app
+```
+
+Installed app:
+
+```text
+/Applications/Microsoft Mail Reader.app
+```
+
+The native app stores its config and token cache in:
+
+```text
+~/Library/Application Support/Microsoft Mail Reader/.env
+~/Library/Application Support/Microsoft Mail Reader/.ms-mail-token-cache.json
+```
+
+Launch the installed app:
+
+```bash
+open "/Applications/Microsoft Mail Reader.app"
+```
+
+## Python CLI
+
+Read recent inbox messages:
+
+```bash
+python3 ms_graph_mail_reader.py --top 10
+```
+
+Read unread messages:
+
+```bash
+python3 ms_graph_mail_reader.py --unread-only --top 20
+```
+
+Include body text:
+
+```bash
+python3 ms_graph_mail_reader.py --include-body --top 5
+```
+
+Output raw JSON:
+
+```bash
+python3 ms_graph_mail_reader.py --json --top 10
+```
+
+## Optional Local Web UI
+
+Start the local web UI:
+
+```bash
+python3 ms_graph_mail_gui.py --open
+```
+
+By default it listens only on `127.0.0.1` and protects `/api/*` endpoints with a random session token generated at startup. Refresh tokens are read by the local backend and are not exposed to the browser page.
+
+## Security Notes
+
+- Never share refresh tokens, access tokens, `.env`, or `.ms-mail-token-cache.json`.
+- Microsoft may return a rotated refresh token. This project caches it locally in `.ms-mail-token-cache.json` with `0600` permissions.
+- The project requests and uses only delegated Graph read access for mail.
+- The native app is ad-hoc signed for local use. Public distribution to other Macs requires Developer ID signing, notarization, and stapling.
+
+## Development
+
+Run syntax checks:
+
+```bash
+python3 -m py_compile ms_graph_mail_reader.py ms_graph_mail_gui.py
+```
+
+Build the native app:
+
+```bash
+INSTALL_APP=0 ./build_macos_app.sh
+```
+
+## License
+
+MIT
