@@ -6,6 +6,7 @@ import SwiftUI
 import WebKit
 
 private let appName = "Microsoft Mail Reader"
+private let thirdPartyDisclaimer = "独立第三方工具，与 Microsoft 无隶属、授权或背书关系"
 private let defaultScope = "https://graph.microsoft.com/Mail.Read"
 private let defaultIMAPScope = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
 private let graphBaseURL = "https://graph.microsoft.com/v1.0"
@@ -2635,6 +2636,25 @@ struct Chip: View {
     }
 }
 
+private func showAboutPanel() {
+    let credits = NSAttributedString(
+        string: """
+        \(thirdPartyDisclaimer)
+
+        本工具仅在本机读取用户已授权的邮箱。
+        """,
+        attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+    )
+
+    NSApplication.shared.orderFrontStandardAboutPanel(options: [
+        .applicationName: appName,
+        .credits: credits
+    ])
+}
+
 @main
 struct NativeMailReaderApp: App {
     @StateObject private var model = MailViewModel()
@@ -2645,6 +2665,11 @@ struct NativeMailReaderApp: App {
                 .environmentObject(model)
         }
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于 \(appName)") {
+                    showAboutPanel()
+                }
+            }
             CommandGroup(after: .newItem) {
                 Button("读取邮件列表") { model.loadMessages() }
                     .keyboardShortcut("r", modifiers: [.command])

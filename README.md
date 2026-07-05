@@ -1,5 +1,9 @@
 # Microsoft Mail Reader
 
+## Disclaimer
+
+独立第三方工具，与 Microsoft 无隶属、授权或背书关系。
+
 Microsoft Mail Reader is a local-only mailbox reader. The native macOS app supports Microsoft Graph and IMAP read modes; the Python CLI and optional local web UI continue to use Microsoft Graph.
 
 The app only reads mail. It does not send mail, delete messages, or mark messages as read.
