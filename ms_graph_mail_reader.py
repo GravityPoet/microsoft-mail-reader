@@ -182,11 +182,23 @@ def parse_api_error(body: str, status_code: int) -> str:
         code = error.get("code") or error.get("error")
         message = error.get("message") or error.get("error_description")
         if code or message:
-            return f"HTTP {status_code}: {code or 'error'} - {message or 'no message'}"
+            return friendly_api_error(status_code, str(code or "error"), str(message or "no message"))
     if isinstance(error, str):
         description = parsed.get("error_description")
-        return f"HTTP {status_code}: {error} - {description or 'no description'}"
+        return friendly_api_error(status_code, error, str(description or "no description"))
     return f"HTTP {status_code}: {body[:500]}"
+
+
+def friendly_api_error(status_code: int, code: str, message: str) -> str:
+    if code == "invalid_grant" and "AADSTS70000" in message:
+        return "\n".join(
+            [
+                f"HTTP {status_code}: Microsoft 登录授权已失效或未授权 Mail.Read。",
+                "请用同一个 Client ID 重新登录并授权 https://graph.microsoft.com/Mail.Read 后，换用新的 Refresh Token。",
+                f"原始错误: {code} - {message}",
+            ]
+        )
+    return f"HTTP {status_code}: {code} - {message}"
 
 
 def exchange_refresh_token(config: Config) -> dict[str, Any]:
@@ -313,7 +325,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--folder", default="inbox", help="Graph mail folder id 或 well-known folder name，默认 inbox")
     parser.add_argument("--top", type=int, default=10, help="每页读取数量，范围 1-50，默认 10")
     parser.add_argument("--pages", type=int, default=1, help="最多读取页数，范围 1-5，默认 1")
-    parser.add_argument("--include-body", action="store_true", help="读取正文文本；默认只打印预览")
+    parser.add_argument("--include-body", action="store_true", help="读取完整正文文本；默认只打印列表预览")
     parser.add_argument("--unread-only", action="store_true", help="只读取未读邮件")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出邮件列表")
     parser.add_argument("--no-save-token", action="store_true", help="不缓存 Microsoft 返回的新 refresh token")

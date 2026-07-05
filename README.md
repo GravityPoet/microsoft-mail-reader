@@ -1,15 +1,18 @@
 # Microsoft Mail Reader
 
-Microsoft Mail Reader is a local-only Microsoft Graph mailbox reader. It can run as a native macOS SwiftUI app, a Python CLI, or an optional local web UI.
+Microsoft Mail Reader is a local-only mailbox reader. The native macOS app supports Microsoft Graph and IMAP read modes; the Python CLI and optional local web UI continue to use Microsoft Graph.
 
-The app only reads mail through Microsoft Graph delegated `Mail.Read`. It does not send mail, delete messages, or mark messages as read.
+The app only reads mail. It does not send mail, delete messages, or mark messages as read.
 
 ## Features
 
 - Native macOS SwiftUI app window.
+- Native app account profiles for switching between multiple Microsoft accounts.
+- Native app read modes: Microsoft Graph or IMAP over SSL/TLS with OAuth2 or password authentication.
 - Python CLI for scripted reads.
 - Optional local web UI bound to `127.0.0.1`.
 - Reads inbox or another Graph mail folder.
+- Reads inbox or another IMAP mail folder.
 - Supports unread-only reads, body previews, full text body reads, pagination, and JSON output.
 - Stores refresh token cache locally with `0600` permissions.
 
@@ -25,10 +28,17 @@ Python CLI / local web UI:
 - Python 3.11 or newer.
 - No third-party Python runtime dependencies.
 
-Microsoft account setup:
+Microsoft Graph setup:
 
 - A Microsoft Entra / Azure app client id.
 - A refresh token already authorized for delegated Microsoft Graph `Mail.Read`.
+
+IMAP setup:
+
+- Email address.
+- For Microsoft mailboxes: client id plus a refresh token authorized for delegated `https://outlook.office.com/IMAP.AccessAsUser.All` access.
+- For servers that still allow password authentication: mailbox password or app-specific password.
+- IMAP server and port. Outlook.com uses `outlook.office365.com` on port `993` with SSL/TLS and requires OAuth2/Modern Auth.
 
 ## Configuration
 
@@ -79,6 +89,7 @@ The native app stores its config and token cache in:
 
 ```text
 ~/Library/Application Support/Microsoft Mail Reader/.env
+~/Library/Application Support/Microsoft Mail Reader/.mail-accounts.json
 ~/Library/Application Support/Microsoft Mail Reader/.ms-mail-token-cache.json
 ```
 
@@ -127,8 +138,9 @@ By default it listens only on `127.0.0.1` and protects `/api/*` endpoints with a
 ## Security Notes
 
 - Never share refresh tokens, access tokens, `.env`, or `.ms-mail-token-cache.json`.
+- Never share `.mail-accounts.json`; it can contain multiple saved refresh tokens and IMAP passwords.
 - Microsoft may return a rotated refresh token. This project caches it locally in `.ms-mail-token-cache.json` with `0600` permissions.
-- The project requests and uses only delegated Graph read access for mail.
+- Graph mode requests delegated Graph read access. IMAP OAuth2 exchanges the saved refresh token for an access token and authenticates with SASL XOAUTH2; password mode sends the configured password only to the selected IMAP server over SSL/TLS.
 - The native app is ad-hoc signed for local use. Public distribution to other Macs requires Developer ID signing, notarization, and stapling.
 
 ## Development

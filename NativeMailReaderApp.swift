@@ -1,13 +1,50 @@
 import AppKit
 import Combine
+import CoreFoundation
 import Foundation
 import SwiftUI
+import WebKit
 
 private let appName = "Microsoft Mail Reader"
 private let defaultScope = "https://graph.microsoft.com/Mail.Read"
+private let defaultIMAPScope = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
 private let graphBaseURL = "https://graph.microsoft.com/v1.0"
+private let defaultIMAPServer = "outlook.office365.com"
+private let defaultIMAPPort = 993
 private let placeholderClientID = "00000000-0000-0000-0000-000000000000"
 private let placeholderRefreshToken = "PASTE_REFRESH_TOKEN_HERE"
+
+enum MailReadMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case graph
+    case imap
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .graph:
+            return "Graph"
+        case .imap:
+            return "IMAP"
+        }
+    }
+}
+
+enum IMAPAuthenticationMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case oauth2
+    case password
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .oauth2:
+            return "OAuth2"
+        case .password:
+            return "密码"
+        }
+    }
+}
 
 struct MailConfig: Sendable {
     let clientID: String
@@ -16,6 +53,126 @@ struct MailConfig: Sendable {
     let scope: String
     let clientSecret: String?
     let cacheFile: URL
+}
+
+enum IMAPAuthentication: Sendable {
+    case oauth2(accessToken: String)
+    case password(String)
+}
+
+struct IMAPConfig: Sendable {
+    let emailAddress: String
+    let authentication: IMAPAuthentication
+    let server: String
+    let port: Int
+    let mailbox: String
+    let unreadOnly: Bool
+    let includeBody: Bool
+    let allowRemoteImages: Bool
+}
+
+struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var readMode: MailReadMode
+    var clientID: String
+    var tenant: String
+    var scope: String
+    var clientSecret: String
+    var refreshToken: String
+    var emailAddress: String
+    var imapAuthenticationMode: IMAPAuthenticationMode
+    var imapPassword: String
+    var imapServer: String
+    var imapPort: Int
+
+    var displayName: String {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanName.isEmpty {
+            return cleanName
+        }
+        if readMode == .imap && !emailAddress.isEmpty {
+            return emailAddress
+        }
+        return clientID.isEmpty ? "未命名账号" : String(clientID.prefix(8))
+    }
+
+    init(
+        id: String,
+        name: String,
+        readMode: MailReadMode = .graph,
+        clientID: String,
+        tenant: String,
+        scope: String,
+        clientSecret: String,
+        refreshToken: String,
+        emailAddress: String = "",
+        imapAuthenticationMode: IMAPAuthenticationMode = .oauth2,
+        imapPassword: String = "",
+        imapServer: String = defaultIMAPServer,
+        imapPort: Int = defaultIMAPPort
+    ) {
+        self.id = id
+        self.name = name
+        self.readMode = readMode
+        self.clientID = clientID
+        self.tenant = tenant
+        self.scope = scope
+        self.clientSecret = clientSecret
+        self.refreshToken = refreshToken
+        self.emailAddress = emailAddress
+        self.imapAuthenticationMode = imapAuthenticationMode
+        self.imapPassword = imapPassword
+        self.imapServer = imapServer
+        self.imapPort = imapPort
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case readMode
+        case clientID
+        case tenant
+        case scope
+        case clientSecret
+        case refreshToken
+        case emailAddress
+        case imapAuthenticationMode
+        case imapPassword
+        case imapServer
+        case imapPort
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        readMode = try container.decodeIfPresent(MailReadMode.self, forKey: .readMode) ?? .graph
+        clientID = try container.decodeIfPresent(String.self, forKey: .clientID) ?? ""
+        tenant = try container.decodeIfPresent(String.self, forKey: .tenant) ?? "common"
+        scope = try container.decodeIfPresent(String.self, forKey: .scope) ?? defaultScope
+        clientSecret = try container.decodeIfPresent(String.self, forKey: .clientSecret) ?? ""
+        refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken) ?? ""
+        emailAddress = try container.decodeIfPresent(String.self, forKey: .emailAddress) ?? ""
+        imapPassword = try container.decodeIfPresent(String.self, forKey: .imapPassword) ?? ""
+        imapServer = try container.decodeIfPresent(String.self, forKey: .imapServer) ?? defaultIMAPServer
+        imapPort = try container.decodeIfPresent(Int.self, forKey: .imapPort) ?? defaultIMAPPort
+        if let savedMode = try container.decodeIfPresent(IMAPAuthenticationMode.self, forKey: .imapAuthenticationMode) {
+            imapAuthenticationMode = savedMode
+        } else if readMode == .imap,
+                  imapServer.lowercased() == defaultIMAPServer,
+                  UUID(uuidString: clientID) != nil,
+                  refreshToken.count >= 40 {
+            imapAuthenticationMode = .oauth2
+        } else {
+            imapAuthenticationMode = .password
+        }
+    }
+}
+
+struct MailAccountStorePayload: Codable, Sendable {
+    var selectedAccountID: String?
+    var accounts: [MailAccountProfile]
 }
 
 struct MailMessage: Identifiable, Hashable, Sendable {
@@ -27,15 +184,66 @@ struct MailMessage: Identifiable, Hashable, Sendable {
     let webLink: String
     let bodyPreview: String
     let body: String
+    let bodyHTML: String
+}
+
+private enum MailTimeFormatter {
+    static func utc8Display(_ rawValue: String) -> String {
+        let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else {
+            return "时间未知"
+        }
+        guard let date = parseISO8601(value) else {
+            return value
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 8 * 60 * 60)
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return "UTC+8 \(formatter.string(from: date))"
+    }
+
+    private static func parseISO8601(_ value: String) -> Date? {
+        let formats: [ISO8601DateFormatter.Options] = [
+            [.withInternetDateTime, .withFractionalSeconds],
+            [.withInternetDateTime]
+        ]
+
+        for options in formats {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = options
+            if let date = formatter.date(from: value) {
+                return date
+            }
+        }
+        return nil
+    }
+}
+
+extension MailMessage {
+    var receivedUTC8Text: String {
+        MailTimeFormatter.utc8Display(receivedDateTime)
+    }
+
+    var senderText: String {
+        sender.isEmpty ? "发件人未知" : sender
+    }
+
+    var previewText: String {
+        MailMIME.compactText(bodyPreview, limit: 220)
+    }
 }
 
 struct TokenResponse: Decodable, Sendable {
     let accessToken: String
     let refreshToken: String?
+    let expiresIn: Int?
 
     enum CodingKeys: String, CodingKey {
         case accessToken = "access_token"
         case refreshToken = "refresh_token"
+        case expiresIn = "expires_in"
     }
 }
 
@@ -75,6 +283,7 @@ struct GraphEmailAddress: Decodable, Sendable {
 }
 
 struct GraphBody: Decodable, Sendable {
+    let contentType: String?
     let content: String?
 }
 
@@ -94,6 +303,7 @@ final class ConfigStore {
     let appSupportDirectory: URL
     let envFile: URL
     let cacheFile: URL
+    let accountsFile: URL
 
     init() throws {
         let base = try FileManager.default.url(
@@ -105,6 +315,7 @@ final class ConfigStore {
         appSupportDirectory = base.appendingPathComponent(appName, isDirectory: true)
         envFile = appSupportDirectory.appendingPathComponent(".env")
         cacheFile = appSupportDirectory.appendingPathComponent(".ms-mail-token-cache.json")
+        accountsFile = appSupportDirectory.appendingPathComponent(".mail-accounts.json")
     }
 
     func ensureFiles() throws {
@@ -172,6 +383,23 @@ final class ConfigStore {
         try setPrivatePermissions(envFile)
     }
 
+    func loadAccountState() throws -> MailAccountStorePayload {
+        if FileManager.default.fileExists(atPath: accountsFile.path) {
+            let data = try Data(contentsOf: accountsFile)
+            return try JSONDecoder().decode(MailAccountStorePayload.self, from: data)
+        }
+        return try legacyAccountState()
+    }
+
+    func saveAccountState(_ payload: MailAccountStorePayload) throws {
+        try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(payload)
+        try data.write(to: accountsFile, options: .atomic)
+        try setPrivatePermissions(accountsFile)
+    }
+
     func readCachedRefreshToken() -> String? {
         guard let data = try? Data(contentsOf: cacheFile),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -190,6 +418,35 @@ final class ConfigStore {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: cacheFile, options: .atomic)
         try setPrivatePermissions(cacheFile)
+    }
+
+    private func legacyAccountState() throws -> MailAccountStorePayload {
+        let env = try loadEnv()
+        let rawClientID = env["MS_CLIENT_ID"] ?? ""
+        let clientID = rawClientID == placeholderClientID ? "" : rawClientID
+        let token = readCachedRefreshToken() ?? legacyEnvRefreshToken(env)
+        guard !clientID.isEmpty || !token.isEmpty else {
+            return MailAccountStorePayload(selectedAccountID: nil, accounts: [])
+        }
+
+        let account = MailAccountProfile(
+            id: UUID().uuidString,
+            name: "默认账号",
+            clientID: clientID,
+            tenant: env["MS_TENANT"] ?? "common",
+            scope: env["MS_SCOPE"] ?? defaultScope,
+            clientSecret: env["MS_CLIENT_SECRET"] ?? "",
+            refreshToken: token
+        )
+        return MailAccountStorePayload(selectedAccountID: account.id, accounts: [account])
+    }
+
+    private func legacyEnvRefreshToken(_ env: [String: String]) -> String {
+        let token = env["MS_REFRESH_TOKEN"] ?? ""
+        if token == placeholderRefreshToken {
+            return ""
+        }
+        return token
     }
 
     private func setPrivatePermissions(_ url: URL) throws {
@@ -231,7 +488,8 @@ struct GraphClient {
         top: Int,
         pages: Int,
         includeBody: Bool,
-        unreadOnly: Bool
+        unreadOnly: Bool,
+        allowRemoteImages: Bool
     ) async throws -> [MailMessage] {
         var messages: [MailMessage] = []
         var nextURL: URL? = buildMessagesURL(folder: folder, top: top, includeBody: includeBody, unreadOnly: unreadOnly)
@@ -243,7 +501,10 @@ struct GraphClient {
             var request = URLRequest(url: url)
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.setValue("outlook.body-content-type=\"text\"", forHTTPHeaderField: "Prefer")
+            request.setValue(
+                includeBody ? "outlook.body-content-type=\"html\"" : "outlook.body-content-type=\"text\"",
+                forHTTPHeaderField: "Prefer"
+            )
 
             let data = try await requestData(request)
             let response: GraphMessagesResponse
@@ -253,7 +514,7 @@ struct GraphClient {
                 throw MailReaderError.api("Graph messages 响应结构不符合预期")
             }
 
-            messages.append(contentsOf: response.value.map(normalize))
+            messages.append(contentsOf: response.value.map { normalize($0, allowRemoteImages: allowRemoteImages) })
             if let rawNext = response.nextLink {
                 nextURL = URL(string: rawNext)
             } else {
@@ -286,7 +547,7 @@ struct GraphClient {
         return components.url!
     }
 
-    private static func normalize(_ item: GraphMessage) -> MailMessage {
+    private static func normalize(_ item: GraphMessage, allowRemoteImages: Bool) -> MailMessage {
         let name = item.from?.emailAddress?.name ?? ""
         let mailbox = item.from?.emailAddress?.mailbox ?? ""
         let sender: String
@@ -296,6 +557,9 @@ struct GraphClient {
             sender = mailbox
         }
 
+        let rawBody = item.body?.content ?? ""
+        let isHTML = item.body?.contentType?.lowercased() == "html"
+        let preview = MailMIME.compactText(item.bodyPreview ?? "", limit: 220)
         return MailMessage(
             id: item.id ?? UUID().uuidString,
             receivedDateTime: item.receivedDateTime ?? "",
@@ -303,8 +567,9 @@ struct GraphClient {
             sender: sender,
             isRead: item.isRead ?? true,
             webLink: item.webLink ?? "",
-            bodyPreview: item.bodyPreview ?? "",
-            body: item.body?.content ?? ""
+            bodyPreview: preview,
+            body: isHTML ? MailMIME.plainText(fromHTML: rawBody) : rawBody,
+            bodyHTML: isHTML ? MailMIME.sanitizedHTML(rawBody, allowRemoteImages: allowRemoteImages) : ""
         )
     }
 
@@ -324,15 +589,26 @@ struct GraphClient {
             if let error = object["error"] as? [String: Any] {
                 let code = error["code"] ?? error["error"] ?? "error"
                 let message = error["message"] ?? error["error_description"] ?? "no message"
-                return "HTTP \(statusCode): \(code) - \(message)"
+                return friendlyAPIError(statusCode: statusCode, code: "\(code)", message: "\(message)")
             }
             if let error = object["error"] as? String {
                 let description = object["error_description"] as? String ?? "no description"
-                return "HTTP \(statusCode): \(error) - \(description)"
+                return friendlyAPIError(statusCode: statusCode, code: error, message: description)
             }
         }
         let body = String(data: data, encoding: .utf8) ?? ""
         return "HTTP \(statusCode): \(body.prefix(500))"
+    }
+
+    private static func friendlyAPIError(statusCode: Int, code: String, message: String) -> String {
+        if code == "invalid_grant" && message.contains("AADSTS70000") {
+            return [
+                "HTTP \(statusCode): Microsoft 登录授权已失效，或 Refresh Token 不包含当前读取模式请求的权限。",
+                "请用同一个 Client ID 重新登录并授权对应 Scope，再换用新的 Refresh Token。Graph 需要 Mail.Read，IMAP 需要 IMAP.AccessAsUser.All。",
+                "原始错误: \(code) - \(message)"
+            ].joined(separator: "\n")
+        }
+        return "HTTP \(statusCode): \(code) - \(message)"
     }
 
     private static func formEncoded(_ values: [String: String]) -> String {
@@ -349,28 +625,880 @@ struct GraphClient {
     }
 }
 
+private struct IMAPLoadResult: Sendable {
+    let messages: [MailMessage]
+    let reusedSession: Bool
+}
+
+struct IMAPClient {
+    static func validateLogin(_ config: IMAPConfig) async throws {
+        try await Task.detached {
+            let connection = try IMAPConnection(config: config)
+            defer { connection.close() }
+            try connection.login()
+            try? connection.logout()
+        }.value
+    }
+
+    fileprivate static func listMessages(config: IMAPConfig, top: Int, pages: Int) async throws -> IMAPLoadResult {
+        try await IMAPSessionPool.shared.listMessages(config: config, top: top, pages: pages)
+    }
+
+}
+
+private actor IMAPSessionPool {
+    static let shared = IMAPSessionPool()
+
+    private var connection: IMAPConnection?
+    private var identity = ""
+    private var selectedMailbox = ""
+
+    func listMessages(config: IMAPConfig, top: Int, pages: Int) throws -> IMAPLoadResult {
+        let key = sessionIdentity(for: config)
+        let canRetry = connection != nil && identity == key
+        do {
+            return try performList(config: config, top: top, pages: pages, key: key)
+        } catch {
+            reset()
+            guard canRetry else {
+                throw error
+            }
+            return try performList(config: config, top: top, pages: pages, key: key)
+        }
+    }
+
+    private func performList(config: IMAPConfig, top: Int, pages: Int, key: String) throws -> IMAPLoadResult {
+        let reusedConnection = connection != nil && identity == key
+        let activeConnection: IMAPConnection
+        if reusedConnection, let connection {
+            activeConnection = connection
+        } else {
+            reset()
+            let newConnection = try IMAPConnection(config: config)
+            try newConnection.login()
+            connection = newConnection
+            identity = key
+            activeConnection = newConnection
+        }
+
+        if selectedMailbox != config.mailbox {
+            try activeConnection.selectMailbox(config.mailbox)
+            selectedMailbox = config.mailbox
+        }
+
+        let uids = try activeConnection.searchUIDs(unreadOnly: config.unreadOnly)
+        guard !uids.isEmpty else {
+            return IMAPLoadResult(messages: [], reusedSession: reusedConnection)
+        }
+
+        let limit = max(1, min(top, 50)) * max(1, min(pages, 5))
+        let selectedUIDs = Array(uids.suffix(limit).reversed())
+        let messages = try activeConnection.fetchMessages(uids: selectedUIDs, includeBody: config.includeBody)
+        return IMAPLoadResult(messages: messages, reusedSession: reusedConnection)
+    }
+
+    private func sessionIdentity(for config: IMAPConfig) -> String {
+        let authentication: String
+        switch config.authentication {
+        case .oauth2:
+            authentication = "oauth2"
+        case .password(let password):
+            authentication = "password:\(password.hashValue)"
+        }
+        return "\(config.server.lowercased()):\(config.port)|\(config.emailAddress.lowercased())|\(authentication)"
+    }
+
+    private func reset() {
+        connection?.close()
+        connection = nil
+        identity = ""
+        selectedMailbox = ""
+    }
+}
+
+private struct IMAPResponse {
+    var lines: [String]
+    var literals: [Data]
+
+    var text: String {
+        lines.joined(separator: "\n")
+    }
+}
+
+private final class IMAPConnection {
+    private let config: IMAPConfig
+    private let input: InputStream
+    private let output: OutputStream
+    private var commandIndex = 0
+    private var isClosed = false
+
+    init(config: IMAPConfig) throws {
+        self.config = config
+        var inputStream: InputStream?
+        var outputStream: OutputStream?
+        Stream.getStreamsToHost(withName: config.server, port: config.port, inputStream: &inputStream, outputStream: &outputStream)
+        guard let inputStream, let outputStream else {
+            throw MailReaderError.api("无法创建 IMAP 连接")
+        }
+        input = inputStream
+        output = outputStream
+        input.setProperty(StreamSocketSecurityLevel.negotiatedSSL.rawValue, forKey: .socketSecurityLevelKey)
+        output.setProperty(StreamSocketSecurityLevel.negotiatedSSL.rawValue, forKey: .socketSecurityLevelKey)
+        input.open()
+        output.open()
+
+        let greeting = try readLine()
+        guard greeting.hasPrefix("* OK") || greeting.hasPrefix("* PREAUTH") else {
+            throw MailReaderError.api("IMAP 服务器拒绝连接: \(greeting)")
+        }
+    }
+
+    func close() {
+        guard !isClosed else {
+            return
+        }
+        input.close()
+        output.close()
+        isClosed = true
+    }
+
+    func login() throws {
+        switch config.authentication {
+        case .oauth2(let accessToken):
+            let payload = "user=\(config.emailAddress)\u{01}auth=Bearer \(accessToken)\u{01}\u{01}"
+            let encoded = Data(payload.utf8).base64EncodedString()
+            let response = try sendCommand("AUTHENTICATE XOAUTH2 \(encoded)", abortOnContinuation: true)
+            guard responseSucceeded(response) else {
+                throw MailReaderError.api("IMAP OAuth2 登录失败。请确认 Refresh Token 已授权 IMAP.AccessAsUser.All，并在 Outlook 设置中启用 IMAP。")
+            }
+        case .password(let password):
+            let response = try sendCommand("LOGIN \(quote(config.emailAddress)) \(quote(password))")
+            guard responseSucceeded(response) else {
+                throw MailReaderError.api("服务器已连接，但拒绝账号密码登录。Microsoft 邮箱请改选 OAuth2；其他邮箱请确认密码或应用专用密码正确。")
+            }
+        }
+    }
+
+    func logout() throws {
+        _ = try sendCommand("LOGOUT")
+    }
+
+    func selectMailbox(_ mailbox: String) throws {
+        let response = try sendCommand("SELECT \(quote(mailbox))")
+        try requireOK(response, action: "选择邮箱文件夹")
+    }
+
+    func searchUIDs(unreadOnly: Bool) throws -> [Int] {
+        let response = try sendCommand("UID SEARCH \(unreadOnly ? "UNSEEN" : "ALL")")
+        try requireOK(response, action: "搜索邮件")
+        guard let searchLine = response.lines.first(where: { $0.uppercased().hasPrefix("* SEARCH") }) else {
+            return []
+        }
+        return searchLine
+            .split(separator: " ")
+            .dropFirst(2)
+            .compactMap { Int($0) }
+    }
+
+    func fetchMessages(uids: [Int], includeBody: Bool) throws -> [MailMessage] {
+        guard !uids.isEmpty else {
+            return []
+        }
+        let fetchItems = includeBody
+            ? "UID FLAGS INTERNALDATE BODY.PEEK[]<0.500000>"
+            : "UID FLAGS INTERNALDATE BODY.PEEK[HEADER]"
+        let uidSet = uids.map(String.init).joined(separator: ",")
+        let response = try sendCommand("UID FETCH \(uidSet) (\(fetchItems))")
+        try requireOK(response, action: "读取邮件")
+
+        let metadataLines = response.lines.filter { line in
+            line.uppercased().contains(" FETCH (") && uid(fromFetchLine: line) != nil
+        }
+        guard metadataLines.count == response.literals.count else {
+            throw MailReaderError.api("IMAP 批量读取返回不完整：收到 \(metadataLines.count) 条元数据和 \(response.literals.count) 封邮件内容")
+        }
+
+        var messagesByUID: [Int: MailMessage] = [:]
+        for (metadata, literal) in zip(metadataLines, response.literals) {
+            guard let uid = uid(fromFetchLine: metadata) else {
+                continue
+            }
+            let split = includeBody ? MailMIME.splitRawMessage(literal) : nil
+            let headerData = split?.headerData ?? literal
+            let bodyData = split?.body ?? Data()
+            let headerText = MailMIME.string(from: headerData, charset: "utf-8")
+            let headers = MailMIME.headers(from: headerText)
+            let subject = MailMIME.decodeHeaderValue(headers["subject"] ?? "")
+            let sender = MailMIME.decodeHeaderValue(headers["from"] ?? "")
+            let content = includeBody
+                ? MailMIME.messageContent(
+                    headerText: headerText,
+                    bodyData: bodyData,
+                    allowRemoteImages: config.allowRemoteImages
+                )
+                : (text: "", html: "")
+            let preview = includeBody ? MailMIME.compactText(content.text, limit: 220) : ""
+            let received = MailMIME.isoDate(responseText: metadata, headerDate: headers["date"])
+
+            messagesByUID[uid] = MailMessage(
+                id: "imap-\(config.emailAddress)-\(uid)",
+                receivedDateTime: received,
+                subject: subject.isEmpty ? "(no subject)" : subject,
+                sender: sender,
+                isRead: metadata.uppercased().contains("\\SEEN"),
+                webLink: "",
+                bodyPreview: preview,
+                body: includeBody ? content.text : "",
+                bodyHTML: includeBody ? content.html : ""
+            )
+        }
+        return uids.compactMap { messagesByUID[$0] }
+    }
+
+    private func uid(fromFetchLine line: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?i)\bUID\s+(\d+)\b"#) else {
+            return nil
+        }
+        let nsLine = line as NSString
+        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else {
+            return nil
+        }
+        return Int(nsLine.substring(with: match.range(at: 1)))
+    }
+
+    private func sendCommand(_ command: String, abortOnContinuation: Bool = false) throws -> IMAPResponse {
+        commandIndex += 1
+        let tag = String(format: "A%04d", commandIndex)
+        try write("\(tag) \(command)\r\n")
+        return try readTaggedResponse(tag: tag, abortOnContinuation: abortOnContinuation)
+    }
+
+    private func readTaggedResponse(tag: String, abortOnContinuation: Bool = false) throws -> IMAPResponse {
+        var lines: [String] = []
+        var literals: [Data] = []
+
+        while true {
+            let line = try readLine()
+            lines.append(line)
+            if abortOnContinuation && line.hasPrefix("+") {
+                try write("\r\n")
+                continue
+            }
+            if let length = literalLength(in: line) {
+                literals.append(try readData(byteCount: length))
+            }
+            if line.hasPrefix("\(tag) ") {
+                return IMAPResponse(lines: lines, literals: literals)
+            }
+        }
+    }
+
+    private func requireOK(_ response: IMAPResponse, action: String) throws {
+        guard responseSucceeded(response) else {
+            throw MailReaderError.api("\(action)失败: \(response.lines.last ?? response.text)")
+        }
+    }
+
+    private func responseSucceeded(_ response: IMAPResponse) -> Bool {
+        guard let tagged = response.lines.last else {
+            return false
+        }
+        return tagged.uppercased().contains(" OK")
+    }
+
+    private func write(_ text: String) throws {
+        let data = Data(text.utf8)
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
+            }
+            var sent = 0
+            while sent < data.count {
+                let written = output.write(base.advanced(by: sent), maxLength: data.count - sent)
+                if written < 0 {
+                    throw MailReaderError.api("IMAP 写入失败: \(output.streamError?.localizedDescription ?? "unknown")")
+                }
+                if written == 0 {
+                    throw MailReaderError.api("IMAP 写入中断")
+                }
+                sent += written
+            }
+        }
+    }
+
+    private func readLine() throws -> String {
+        var bytes: [UInt8] = []
+        while true {
+            let byte = try readByte()
+            bytes.append(byte)
+            if byte == 10 {
+                break
+            }
+            if bytes.count > 16_384 {
+                throw MailReaderError.api("IMAP 响应行过长")
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+    }
+
+    private func readByte() throws -> UInt8 {
+        var byte: UInt8 = 0
+        let count = input.read(&byte, maxLength: 1)
+        if count < 0 {
+            throw MailReaderError.api("IMAP 读取失败: \(input.streamError?.localizedDescription ?? "unknown")")
+        }
+        if count == 0 {
+            throw MailReaderError.api("IMAP 连接已关闭")
+        }
+        return byte
+    }
+
+    private func readData(byteCount: Int) throws -> Data {
+        var data = Data(count: byteCount)
+        try data.withUnsafeMutableBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
+            }
+            var received = 0
+            while received < byteCount {
+                let count = input.read(base.advanced(by: received), maxLength: byteCount - received)
+                if count < 0 {
+                    throw MailReaderError.api("IMAP literal 读取失败: \(input.streamError?.localizedDescription ?? "unknown")")
+                }
+                if count == 0 {
+                    throw MailReaderError.api("IMAP literal 读取中断")
+                }
+                received += count
+            }
+        }
+        return data
+    }
+
+    private func quote(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private func literalLength(in line: String) -> Int? {
+        guard line.hasSuffix("}"), let open = line.lastIndex(of: "{") else {
+            return nil
+        }
+        let raw = line[line.index(after: open)..<line.index(before: line.endIndex)]
+        return Int(raw)
+    }
+}
+
+private enum MailMIME {
+    private struct BodyCandidates {
+        var plainText: [String] = []
+        var htmlText: [String] = []
+        var htmlBody: [String] = []
+
+        mutating func append(_ other: BodyCandidates) {
+            plainText.append(contentsOf: other.plainText)
+            htmlText.append(contentsOf: other.htmlText)
+            htmlBody.append(contentsOf: other.htmlBody)
+        }
+    }
+
+    static func headers(from headerText: String) -> [String: String] {
+        var unfolded: [String] = []
+        for line in headerText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
+            if let first = line.unicodeScalars.first, CharacterSet.whitespaces.contains(first), !unfolded.isEmpty {
+                unfolded[unfolded.count - 1] += " " + line.trimmingCharacters(in: .whitespaces)
+            } else {
+                unfolded.append(String(line))
+            }
+        }
+
+        var result: [String: String] = [:]
+        for line in unfolded {
+            guard let colon = line.firstIndex(of: ":") else {
+                continue
+            }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                result[name] = value
+            }
+        }
+        return result
+    }
+
+    static func decodeHeaderValue(_ value: String) -> String {
+        let pattern = #"=\?([^?]+)\?([bBqQ])\?([^?]*)\?="#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return value
+        }
+        let nsValue = value as NSString
+        let matches = regex.matches(in: value, range: NSRange(location: 0, length: nsValue.length))
+        guard !matches.isEmpty else {
+            return value
+        }
+
+        var output = ""
+        var cursor = 0
+        for match in matches {
+            output += nsValue.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            let charset = nsValue.substring(with: match.range(at: 1))
+            let encoding = nsValue.substring(with: match.range(at: 2)).uppercased()
+            let payload = nsValue.substring(with: match.range(at: 3))
+            let data: Data?
+            if encoding == "B" {
+                data = Data(base64Encoded: payload)
+            } else {
+                data = decodeQuotedPrintable(Data(payload.replacingOccurrences(of: "_", with: " ").utf8))
+            }
+            if let data {
+                output += string(from: data, charset: charset)
+            }
+            cursor = match.range.location + match.range.length
+        }
+        output += nsValue.substring(from: cursor)
+        return output.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func messageContent(headerText: String, bodyData: Data, allowRemoteImages: Bool) -> (text: String, html: String) {
+        let messageHeaders = headers(from: headerText)
+        let candidates = bodyCandidates(
+            headers: messageHeaders,
+            bodyData: bodyData,
+            depth: 0,
+            allowRemoteImages: allowRemoteImages
+        )
+        let plainText = joinedBodyText(candidates.plainText)
+        let htmlText = joinedBodyText(candidates.htmlText)
+        return (
+            plainText.isEmpty ? htmlText : plainText,
+            candidates.htmlBody.first ?? ""
+        )
+    }
+
+    static func splitRawMessage(_ data: Data) -> (headerData: Data, body: Data) {
+        let split = splitHeadersAndBody(data)
+        return (
+            split.headers.data(using: .isoLatin1) ?? Data(split.headers.utf8),
+            split.body
+        )
+    }
+
+    static func plainText(fromHTML value: String) -> String {
+        stripHTML(value)
+    }
+
+    static func sanitizedHTML(_ value: String, allowRemoteImages: Bool = false) -> String {
+        let safeStyles = safeStyleBlocks(from: value)
+        var html = value
+            .replacingOccurrences(of: "(?is)<!--.*?(?:-->|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<script\\b[^>]*>.*?(?:</script>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<iframe\\b[^>]*>.*?(?:</iframe>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<object\\b[^>]*>.*?(?:</object>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<style\\b[^>]*>.*?(?:</style>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<head\\b[^>]*>.*?(?:</head>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<(?:embed|base|link|meta)\\b[^>]*>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)</?form\\b[^>]*>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<input\\b[^>]*>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<(?:button|textarea|select|option)\\b[^>]*>.*?</(?:button|textarea|select|option)>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)\\s+on[a-z]+\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)\\s+src\\s*=\\s*\"\\s*cid:[^\"]*\"", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)\\s+src\\s*=\\s*'\\s*cid:[^']*'", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)\\s+src\\s*=\\s*cid:[^\\s>]+", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)url\\(\\s*\"\\s*(?:https?:)?//[^\"]*\"\\s*\\)", with: "none", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)url\\(\\s*'\\s*(?:https?:)?//[^']*'\\s*\\)", with: "none", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)url\\(\\s*(?:https?:)?//[^\\s)]+\\s*\\)", with: "none", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)href\\s*=\\s*\"\\s*(?:javascript|data):[^\"]*\"", with: "href=\"#\"", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)href\\s*=\\s*'\\s*(?:javascript|data):[^']*'", with: "href=\"#\"", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)href\\s*=\\s*(?:javascript|data):[^\\s>]+", with: "href=\"#\"", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<!doctype[^>]*>", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)</?(?:html|head|body)\\b[^>]*>", with: "", options: .regularExpression)
+        if !allowRemoteImages {
+            html = html
+                .replacingOccurrences(of: "(?is)\\s+(?:src|srcset|background)\\s*=\\s*\"\\s*(?:https?:)?//[^\"]*\"", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?is)\\s+(?:src|srcset|background)\\s*=\\s*'\\s*(?:https?:)?//[^']*'", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?is)\\s+(?:src|background)\\s*=\\s*(?:https?:)?//[^\\s>]+", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?is)<img\\b(?!(?=[^>]*\\bsrc\\s*=))[^>]*>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?is)<img\\b[^>]*\\bsrc\\s*=\\s*(?:\"\\s*\"|'\\s*'|\\s)[^>]*>", with: "", options: .regularExpression)
+        }
+        html = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        if safeStyles.isEmpty {
+            return html
+        }
+        return "<style>\(safeStyles)</style>\n\(html)"
+    }
+
+    static func compactText(_ value: String, limit: Int) -> String {
+        let normalized = decodeHTMLEntities(value)
+            .replacingOccurrences(of: "\u{00a0}", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        if normalized.count <= limit {
+            return normalized
+        }
+        return String(normalized.prefix(max(1, limit - 1))) + "…"
+    }
+
+    static func isoDate(responseText: String, headerDate: String?) -> String {
+        if let date = internalDate(from: responseText) ?? mailDate(from: headerDate ?? "") {
+            return ISO8601DateFormatter().string(from: date)
+        }
+        return ""
+    }
+
+    static func string(from data: Data, charset: String?) -> String {
+        if let charset,
+           let cfEncoding = CFStringConvertIANACharSetNameToEncoding(charset as CFString).nonInvalid,
+           let decoded = String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))) {
+            return decoded
+        }
+        if let decoded = String(data: data, encoding: .utf8) {
+            return decoded
+        }
+        if let decoded = String(data: data, encoding: .isoLatin1) {
+            return decoded
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func decodeBody(_ data: Data, headers: [String: String]) -> String {
+        let transfer = (headers["content-transfer-encoding"] ?? "").lowercased()
+        let decodedData: Data
+        if transfer == "base64" {
+            let filtered = String(decoding: data, as: UTF8.self).filter { !$0.isWhitespace }
+            decodedData = Data(base64Encoded: filtered) ?? data
+        } else if transfer == "quoted-printable" {
+            decodedData = decodeQuotedPrintable(data)
+        } else {
+            decodedData = data
+        }
+        return string(from: decodedData, charset: parameter("charset", in: headers["content-type"] ?? ""))
+    }
+
+    private static func bodyCandidates(
+        headers: [String: String],
+        bodyData: Data,
+        depth: Int,
+        allowRemoteImages: Bool
+    ) -> BodyCandidates {
+        guard depth < 12 else {
+            return BodyCandidates()
+        }
+
+        let contentType = (headers["content-type"] ?? "text/plain").lowercased()
+        let disposition = (headers["content-disposition"] ?? "").lowercased()
+        if disposition.contains("attachment") {
+            return BodyCandidates()
+        }
+
+        if contentType.hasPrefix("multipart/") {
+            guard let boundary = parameter("boundary", in: headers["content-type"] ?? "") else {
+                return BodyCandidates()
+            }
+            var candidates = BodyCandidates()
+            for rawPart in multipartParts(bodyData, boundary: boundary) {
+                let parsed = splitHeadersAndBody(rawPart)
+                let partHeaders = self.headers(from: parsed.headers)
+                candidates.append(
+                    bodyCandidates(
+                        headers: partHeaders,
+                        bodyData: parsed.body,
+                        depth: depth + 1,
+                        allowRemoteImages: allowRemoteImages
+                    )
+                )
+            }
+            return candidates
+        }
+
+        let decoded = decodeBody(bodyData, headers: headers).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decoded.isEmpty else {
+            return BodyCandidates()
+        }
+        if contentType.hasPrefix("text/plain") {
+            let text = cleanText(decoded)
+            return text.isEmpty ? BodyCandidates() : BodyCandidates(plainText: [text])
+        }
+        if contentType.hasPrefix("text/html") {
+            let text = stripHTML(decoded)
+            let html = sanitizedHTML(decoded, allowRemoteImages: allowRemoteImages)
+            if text.isEmpty && html.isEmpty {
+                return BodyCandidates()
+            }
+            return BodyCandidates(
+                htmlText: text.isEmpty ? [] : [text],
+                htmlBody: html.isEmpty ? [] : [html]
+            )
+        }
+        return BodyCandidates()
+    }
+
+    private static func multipartParts(_ bodyData: Data, boundary: String) -> [Data] {
+        guard let rawBody = String(data: bodyData, encoding: .isoLatin1) else {
+            return []
+        }
+        return rawBody
+            .components(separatedBy: "--\(boundary)")
+            .compactMap { rawPart in
+                var part = rawPart
+                if part.hasPrefix("--") {
+                    return nil
+                }
+                if part.hasPrefix("\r\n") {
+                    part.removeFirst(2)
+                } else if part.hasPrefix("\n") {
+                    part.removeFirst()
+                }
+                while part.hasSuffix("\r\n") {
+                    part.removeLast(2)
+                }
+                while part.hasSuffix("\n") {
+                    part.removeLast()
+                }
+                guard !part.isEmpty else {
+                    return nil
+                }
+                return part.data(using: .isoLatin1)
+            }
+    }
+
+    private static func splitHeadersAndBody(_ data: Data) -> (headers: String, body: Data) {
+        let value = String(data: data, encoding: .isoLatin1) ?? ""
+        if let range = value.range(of: "\r\n\r\n") {
+            let headerText = String(value[..<range.lowerBound])
+            let body = String(value[range.upperBound...]).data(using: .isoLatin1) ?? Data()
+            return (headerText, body)
+        }
+        if let range = value.range(of: "\n\n") {
+            let headerText = String(value[..<range.lowerBound])
+            let body = String(value[range.upperBound...]).data(using: .isoLatin1) ?? Data()
+            return (headerText, body)
+        }
+        return ("", data)
+    }
+
+    private static func stripHTML(_ value: String) -> String {
+        let text = value
+            .replacingOccurrences(of: "(?is)<!--.*?(?:-->|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<style\\b[^>]*>.*?(?:</style>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<script\\b[^>]*>.*?(?:</script>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<head\\b[^>]*>.*?(?:</head>|$)", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)</(?:p|div|tr|table|h[1-6]|li)>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<[^>]+>", with: " ", options: .regularExpression)
+        return cleanText(text)
+    }
+
+    private static func cleanText(_ value: String) -> String {
+        decodeHTMLEntities(value)
+            .replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\n[ \t]+"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTMLEntities(_ value: String) -> String {
+        let namedEntities = [
+            ("&amp;", "&"),
+            ("&nbsp;", " "),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&#39;", "'")
+        ]
+        var decoded = value
+        for _ in 0..<2 {
+            for (entity, replacement) in namedEntities {
+                decoded = decoded.replacingOccurrences(of: entity, with: replacement, options: .caseInsensitive)
+            }
+        }
+        guard let regex = try? NSRegularExpression(pattern: #"&#(x[0-9A-Fa-f]+|[0-9]+);"#) else {
+            return decoded
+        }
+        let mutable = NSMutableString(string: decoded)
+        let matches = regex.matches(in: decoded, range: NSRange(location: 0, length: mutable.length)).reversed()
+        for match in matches {
+            let raw = mutable.substring(with: match.range(at: 1))
+            let number: UInt32?
+            if raw.lowercased().hasPrefix("x") {
+                number = UInt32(raw.dropFirst(), radix: 16)
+            } else {
+                number = UInt32(raw, radix: 10)
+            }
+            if let number, let scalar = UnicodeScalar(number) {
+                mutable.replaceCharacters(in: match.range, with: String(scalar))
+            }
+        }
+        return mutable as String
+    }
+
+    private static func safeStyleBlocks(from value: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "(?is)<style\\b[^>]*>(.*?)</style>") else {
+            return ""
+        }
+        let nsValue = value as NSString
+        return regex.matches(in: value, range: NSRange(location: 0, length: nsValue.length))
+            .map { nsValue.substring(with: $0.range(at: 1)) }
+            .map(sanitizeCSS)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private static func sanitizeCSS(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "(?is)@import\\b[^;]*;", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)@font-face\\s*\\{.*?\\}", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)url\\(\\s*\"\\s*(?:https?:)?//[^\"]*\"\\s*\\)", with: "none", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)url\\(\\s*'\\s*(?:https?:)?//[^']*'\\s*\\)", with: "none", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)url\\(\\s*(?:https?:)?//[^\\s)]+\\s*\\)", with: "none", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)expression\\s*\\([^)]*\\)", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)javascript\\s*:", with: "", options: .regularExpression)
+    }
+
+    private static func joinedBodyText(_ values: [String]) -> String {
+        values
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    private static func decodeQuotedPrintable(_ data: Data) -> Data {
+        let bytes = [UInt8](data)
+        var output: [UInt8] = []
+        var index = 0
+        while index < bytes.count {
+            if bytes[index] == 61 {
+                if index + 2 < bytes.count, bytes[index + 1] == 13, bytes[index + 2] == 10 {
+                    index += 3
+                    continue
+                }
+                if index + 1 < bytes.count, bytes[index + 1] == 10 {
+                    index += 2
+                    continue
+                }
+                if index + 2 < bytes.count,
+                   let high = hexValue(bytes[index + 1]),
+                   let low = hexValue(bytes[index + 2]) {
+                    output.append(high * 16 + low)
+                    index += 3
+                    continue
+                }
+            }
+            output.append(bytes[index])
+            index += 1
+        }
+        return Data(output)
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57:
+            return byte - 48
+        case 65...70:
+            return byte - 55
+        case 97...102:
+            return byte - 87
+        default:
+            return nil
+        }
+    }
+
+    private static func parameter(_ name: String, in value: String) -> String? {
+        let parts = value.split(separator: ";").dropFirst()
+        for part in parts {
+            let pair = part.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2 else {
+                continue
+            }
+            let key = pair[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if key == name.lowercased() {
+                return pair[1]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            }
+        }
+        return nil
+    }
+
+    private static func internalDate(from value: String) -> Date? {
+        guard let regex = try? NSRegularExpression(pattern: #"INTERNALDATE "([^"]+)""#) else {
+            return nil
+        }
+        let nsValue = value as NSString
+        guard let match = regex.firstMatch(in: value, range: NSRange(location: 0, length: nsValue.length)) else {
+            return nil
+        }
+        let raw = nsValue.substring(with: match.range(at: 1))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "dd-MMM-yyyy HH:mm:ss Z"
+        return formatter.date(from: raw)
+    }
+
+    private static func mailDate(from value: String) -> Date? {
+        let formats = [
+            "EEE, d MMM yyyy HH:mm:ss Z",
+            "EEE, dd MMM yyyy HH:mm:ss Z",
+            "d MMM yyyy HH:mm:ss Z",
+            "dd MMM yyyy HH:mm:ss Z"
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value) {
+                return date
+            }
+        }
+        return nil
+    }
+}
+
+private extension CFStringEncoding {
+    var nonInvalid: CFStringEncoding? {
+        self == kCFStringEncodingInvalidId ? nil : self
+    }
+}
+
 @MainActor
 final class MailViewModel: ObservableObject {
+    @Published var accounts: [MailAccountProfile] = []
+    @Published var selectedAccountID = ""
+    @Published var accountName = ""
+    @Published var readMode: MailReadMode = .graph
     @Published var clientID = ""
     @Published var tenant = "common"
     @Published var scope = defaultScope
     @Published var clientSecret = ""
     @Published var refreshTokenInput = ""
     @Published var hasRefreshToken = false
+    @Published var showRefreshToken = false
+    @Published var emailAddress = ""
+    @Published var imapAuthenticationMode: IMAPAuthenticationMode = .oauth2
+    @Published var imapPassword = ""
+    @Published var imapServer = defaultIMAPServer
+    @Published var imapPort = defaultIMAPPort
+    @Published var showIMAPPassword = false
 
     @Published var folder = "inbox"
     @Published var top = 10
     @Published var pages = 1
     @Published var unreadOnly = false
-    @Published var includeBody = false
+    @Published var includeBody = true
+    @Published var allowRemoteImages = false
 
     @Published var messages: [MailMessage] = []
     @Published var selectedMessageID: MailMessage.ID?
+    @Published private var locallyViewedMessageIDs: Set<MailMessage.ID> = []
     @Published var isBusy = false
     @Published var statusText = ""
     @Published var errorMessage: String?
 
     let store: ConfigStore
+    private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
 
     init() {
         do {
@@ -386,16 +1514,88 @@ final class MailViewModel: ObservableObject {
         messages.first { $0.id == selectedMessageID }
     }
 
+    var readModeLabel: String {
+        readMode.label
+    }
+
+    var unreadCount: Int {
+        messages.filter { isUnread($0) }.count
+    }
+
+    var selectedAccountDisplay: String {
+        selectedAccount?.displayName ?? (accountName.isEmpty ? "未命名账号" : accountName)
+    }
+
+    private var selectedAccount: MailAccountProfile? {
+        accounts.first(where: { $0.id == selectedAccountID })
+    }
+
     func loadStoredValues() {
         do {
-            let env = try store.loadEnv()
-            let storedClientID = env["MS_CLIENT_ID"] ?? ""
-            clientID = storedClientID == placeholderClientID ? "" : storedClientID
-            tenant = env["MS_TENANT"] ?? "common"
-            scope = env["MS_SCOPE"] ?? defaultScope
-            clientSecret = env["MS_CLIENT_SECRET"] ?? ""
-            hasRefreshToken = store.readCachedRefreshToken() != nil || !normalizedEnvRefreshToken(env).isEmpty
-            statusText = "配置文件: \(store.envFile.path)"
+            let state = try store.loadAccountState()
+            accounts = state.accounts.isEmpty ? [blankAccount(name: "默认账号")] : state.accounts
+            let preferredID = state.selectedAccountID.flatMap { id in
+                accounts.contains { $0.id == id } ? id : nil
+            } ?? accounts[0].id
+            selectedAccountID = preferredID
+            if let account = accounts.first(where: { $0.id == preferredID }) {
+                applyAccount(account)
+            }
+            statusText = "账号配置: \(store.accountsFile.path)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func selectAccount(id: String) {
+        guard let account = accounts.first(where: { $0.id == id }) else {
+            return
+        }
+        applyAccount(account)
+        messages = []
+        selectedMessageID = nil
+        locallyViewedMessageIDs = []
+        imapAccessTokenCache = nil
+        statusText = "已切换账号: \(account.displayName)"
+    }
+
+    func addAccount() {
+        let account = blankAccount(name: "账号 \(accounts.count + 1)")
+        accounts.append(account)
+        selectedAccountID = account.id
+        applyAccount(account)
+        messages = []
+        selectedMessageID = nil
+        locallyViewedMessageIDs = []
+        imapAccessTokenCache = nil
+        do {
+            try persistAccountState()
+            statusText = "已新增账号，填写后点击“保存并验证”"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeSelectedAccount() {
+        guard accounts.count > 1,
+              let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+            return
+        }
+        accounts.remove(at: index)
+        let nextIndex = min(index, accounts.count - 1)
+        let nextAccount = accounts[nextIndex]
+        selectedAccountID = nextAccount.id
+        applyAccount(nextAccount)
+        messages = []
+        selectedMessageID = nil
+        locallyViewedMessageIDs = []
+        imapAccessTokenCache = nil
+        do {
+            try persistAccountState()
+            if accountLooksUsable(nextAccount) {
+                try syncLegacyConfig(nextAccount)
+            }
+            statusText = "已删除账号，当前账号: \(nextAccount.displayName)"
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -403,44 +1603,94 @@ final class MailViewModel: ObservableObject {
 
     func saveConfig() {
         run {
-            let config = try self.currentConfig()
-            let token = try await GraphClient.exchangeRefreshToken(config)
-            try self.store.saveEnv(
-                clientID: config.clientID,
-                tenant: config.tenant,
-                scope: config.scope,
-                clientSecret: config.clientSecret,
-                refreshToken: self.refreshTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? self.existingEnvRefreshToken() : self.refreshTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-            if let rotated = token.refreshToken, !rotated.isEmpty {
-                try self.store.writeCachedRefreshToken(rotated)
+            if self.readMode == .graph {
+                let config = try self.currentGraphConfig()
+                let token = try await GraphClient.exchangeRefreshToken(config)
+                let savedRefreshToken: String
+                if let rotated = token.refreshToken, !rotated.isEmpty {
+                    savedRefreshToken = rotated
+                } else {
+                    savedRefreshToken = config.refreshToken
+                }
+                try self.persistCurrentAccount(graphConfig: config, refreshToken: savedRefreshToken)
+                self.hasRefreshToken = true
+            } else {
+                self.imapAccessTokenCache = nil
+                let prepared = try await self.prepareIMAPConfig()
+                let config = prepared.config
+                try await IMAPClient.validateLogin(config)
+                try self.persistCurrentAccount(imapConfig: config, refreshToken: prepared.refreshToken)
             }
-            self.refreshTokenInput = ""
-            self.hasRefreshToken = true
-            self.statusText = "配置保存并验证成功"
+            self.statusText = "配置保存并验证成功: \(self.accountName)"
         }
     }
 
     func loadMessages() {
+        let startedAt = Date()
         run {
-            let config = try self.currentConfig()
-            let token = try await GraphClient.exchangeRefreshToken(config)
-            if let rotated = token.refreshToken, !rotated.isEmpty {
-                try self.store.writeCachedRefreshToken(rotated)
-                self.hasRefreshToken = true
+            let loaded: [MailMessage]
+            var timingDetail = ""
+            if self.readMode == .graph {
+                self.statusText = "正在更新 Microsoft 登录凭据..."
+                let config = try self.currentGraphConfig()
+                let token = try await GraphClient.exchangeRefreshToken(config)
+                if let rotated = token.refreshToken, !rotated.isEmpty {
+                    try self.persistCurrentAccount(graphConfig: config, refreshToken: rotated)
+                    self.hasRefreshToken = true
+                }
+                self.statusText = "正在读取 Graph 邮件..."
+                loaded = try await GraphClient.listMessages(
+                    accessToken: token.accessToken,
+                    folder: self.normalizedGraphFolder(),
+                    top: self.top,
+                    pages: self.pages,
+                    includeBody: self.includeBody,
+                    unreadOnly: self.unreadOnly,
+                    allowRemoteImages: self.allowRemoteImages
+                )
+            } else {
+                self.statusText = "正在连接 IMAP 服务器..."
+                let prepared = try await self.prepareIMAPConfig()
+                let config = prepared.config
+                if self.imapAuthenticationMode == .oauth2,
+                   prepared.refreshToken != self.refreshTokenInput {
+                    try self.persistCurrentAccount(imapConfig: config, refreshToken: prepared.refreshToken)
+                }
+                self.statusText = self.includeBody ? "正在批量读取邮件和正文..." : "正在批量读取邮件列表..."
+                let result = try await IMAPClient.listMessages(config: config, top: self.top, pages: self.pages)
+                loaded = result.messages
+                timingDetail = result.reusedSession ? "，已复用登录" : "，首次连接"
             }
-            let loaded = try await GraphClient.listMessages(
-                accessToken: token.accessToken,
-                folder: self.folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "inbox" : self.folder.trimmingCharacters(in: .whitespacesAndNewlines),
-                top: self.top,
-                pages: self.pages,
-                includeBody: self.includeBody,
-                unreadOnly: self.unreadOnly
-            )
             self.messages = loaded
-            self.selectedMessageID = loaded.first?.id
-            self.statusText = loaded.isEmpty ? "没有读取到邮件" : "已读取 \(loaded.count) 封邮件"
+            self.locallyViewedMessageIDs = []
+            self.selectMessage(id: loaded.first?.id)
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            self.statusText = loaded.isEmpty
+                ? "没有读取到邮件（\(elapsed) 秒\(timingDetail)）"
+                : "已通过 \(self.readModeLabel) 读取 \(loaded.count) 封邮件（\(elapsed) 秒\(timingDetail)）"
         }
+    }
+
+    func selectMessage(id: MailMessage.ID?) {
+        selectedMessageID = id
+        guard let id else {
+            return
+        }
+        locallyViewedMessageIDs.insert(id)
+    }
+
+    func isUnread(_ message: MailMessage) -> Bool {
+        !message.isRead && !locallyViewedMessageIDs.contains(message.id)
+    }
+
+    func readStatusText(for message: MailMessage) -> String {
+        if message.isRead {
+            return "已读"
+        }
+        if locallyViewedMessageIDs.contains(message.id) {
+            return "本机已查看"
+        }
+        return "未读"
     }
 
     func openSelectedInOutlook() {
@@ -467,13 +1717,12 @@ final class MailViewModel: ObservableObject {
         }
     }
 
-    private func currentConfig() throws -> MailConfig {
+    private func currentGraphConfig() throws -> MailConfig {
         let cleanClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTenant = tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "common" : tenant.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanScope = scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultScope : scope.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let typedToken = refreshTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let refreshToken = typedToken.isEmpty ? (store.readCachedRefreshToken() ?? existingEnvRefreshToken()) : typedToken
+        let refreshToken = refreshTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
 
         try validateClientID(cleanClientID)
         try validateTenant(cleanTenant)
@@ -495,19 +1744,234 @@ final class MailViewModel: ObservableObject {
         )
     }
 
-    private func existingEnvRefreshToken() -> String {
-        guard let env = try? store.loadEnv() else {
-            return ""
+    private func prepareIMAPConfig() async throws -> (config: IMAPConfig, refreshToken: String) {
+        if imapAuthenticationMode == .password {
+            return (try currentIMAPConfig(authentication: .password(imapPassword)), refreshTokenInput)
         }
-        return normalizedEnvRefreshToken(env)
+
+        let oauthConfig = try currentIMAPOAuthConfig()
+        let cacheKey = imapTokenCacheKey(config: oauthConfig)
+        if let cached = imapAccessTokenCache,
+           cached.key == cacheKey,
+           cached.expiresAt > Date() {
+            return (
+                try currentIMAPConfig(authentication: .oauth2(accessToken: cached.token)),
+                oauthConfig.refreshToken
+            )
+        }
+
+        let token = try await GraphClient.exchangeRefreshToken(oauthConfig)
+        let rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? oauthConfig.refreshToken
+        let lifetime = max(300, min(token.expiresIn ?? 3_600, 3_600))
+        imapAccessTokenCache = (
+            key: cacheKey,
+            token: token.accessToken,
+            expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
+        )
+        return (
+            try currentIMAPConfig(authentication: .oauth2(accessToken: token.accessToken)),
+            rotatedRefreshToken
+        )
     }
 
-    private func normalizedEnvRefreshToken(_ env: [String: String]) -> String {
-        let token = env["MS_REFRESH_TOKEN"] ?? ""
-        if token == placeholderRefreshToken {
-            return ""
+    private func imapTokenCacheKey(config: MailConfig) -> String {
+        [
+            selectedAccountID,
+            config.clientID,
+            config.tenant,
+            emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ].joined(separator: "|")
+    }
+
+    private func currentIMAPOAuthConfig() throws -> MailConfig {
+        let cleanClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTenant = tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "common" : tenant.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refreshToken = refreshTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        try validateClientID(cleanClientID)
+        try validateTenant(cleanTenant)
+        if refreshToken.count < 40 {
+            throw MailReaderError.config("IMAP OAuth2 需要有效的 Refresh Token（长度应至少为 40 字符）")
         }
-        return token
+
+        return MailConfig(
+            clientID: cleanClientID,
+            refreshToken: refreshToken,
+            tenant: cleanTenant,
+            scope: defaultIMAPScope,
+            clientSecret: cleanSecret.isEmpty ? nil : cleanSecret,
+            cacheFile: store.cacheFile
+        )
+    }
+
+    private func currentIMAPConfig(authentication: IMAPAuthentication) throws -> IMAPConfig {
+        let cleanEmail = emailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanServer = imapServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultIMAPServer : imapServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMailbox = normalizedIMAPMailbox()
+
+        try validateValue(cleanEmail, name: "邮箱地址")
+        try validateValue(cleanServer, name: "IMAP Server")
+        try validateValue(cleanMailbox, name: "邮箱文件夹")
+        if !cleanEmail.contains("@") || cleanEmail.count > 254 {
+            throw MailReaderError.config("邮箱地址格式不正确")
+        }
+        if case .password(let password) = authentication {
+            try validateValue(password, name: "IMAP 密码")
+            if password.isEmpty {
+                throw MailReaderError.config("缺少 IMAP 密码或应用专用密码")
+            }
+        }
+        if cleanServer.count > 253 || cleanServer.range(of: #"^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$"#, options: .regularExpression) == nil {
+            throw MailReaderError.config("IMAP Server 不合法")
+        }
+        if !(1...65535).contains(imapPort) {
+            throw MailReaderError.config("IMAP Port 必须在 1 到 65535 之间")
+        }
+
+        return IMAPConfig(
+            emailAddress: cleanEmail,
+            authentication: authentication,
+            server: cleanServer,
+            port: imapPort,
+            mailbox: cleanMailbox,
+            unreadOnly: unreadOnly,
+            includeBody: includeBody,
+            allowRemoteImages: allowRemoteImages
+        )
+    }
+
+    private func blankAccount(name: String) -> MailAccountProfile {
+        MailAccountProfile(
+            id: UUID().uuidString,
+            name: name,
+            readMode: readMode,
+            clientID: "",
+            tenant: "common",
+            scope: defaultScope,
+            clientSecret: "",
+            refreshToken: "",
+            emailAddress: "",
+            imapAuthenticationMode: .oauth2,
+            imapPassword: "",
+            imapServer: defaultIMAPServer,
+            imapPort: defaultIMAPPort
+        )
+    }
+
+    private func applyAccount(_ account: MailAccountProfile) {
+        accountName = account.name
+        readMode = account.readMode
+        clientID = account.clientID
+        tenant = account.tenant.isEmpty ? "common" : account.tenant
+        scope = account.scope.isEmpty ? defaultScope : account.scope
+        clientSecret = account.clientSecret
+        refreshTokenInput = account.refreshToken
+        hasRefreshToken = !account.refreshToken.isEmpty
+        emailAddress = account.emailAddress
+        imapAuthenticationMode = account.imapAuthenticationMode
+        imapPassword = account.imapPassword
+        imapServer = account.imapServer.isEmpty ? defaultIMAPServer : account.imapServer
+        imapPort = account.imapPort == 0 ? defaultIMAPPort : account.imapPort
+        showRefreshToken = false
+        showIMAPPassword = false
+    }
+
+    private func persistCurrentAccount(graphConfig: MailConfig, refreshToken: String) throws {
+        let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
+        let account = MailAccountProfile(
+            id: accountID,
+            name: cleanName.isEmpty ? "账号 \(accounts.count + 1)" : cleanName,
+            readMode: .graph,
+            clientID: graphConfig.clientID,
+            tenant: graphConfig.tenant,
+            scope: graphConfig.scope,
+            clientSecret: graphConfig.clientSecret ?? "",
+            refreshToken: refreshToken,
+            emailAddress: emailAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+            imapAuthenticationMode: imapAuthenticationMode,
+            imapPassword: imapPassword.trimmingCharacters(in: .whitespacesAndNewlines),
+            imapServer: imapServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultIMAPServer : imapServer.trimmingCharacters(in: .whitespacesAndNewlines),
+            imapPort: imapPort
+        )
+
+        try persistAccount(account)
+        try syncLegacyConfig(account)
+    }
+
+    private func persistCurrentAccount(imapConfig: IMAPConfig, refreshToken: String) throws {
+        let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
+        let account = MailAccountProfile(
+            id: accountID,
+            name: cleanName.isEmpty ? "账号 \(accounts.count + 1)" : cleanName,
+            readMode: .imap,
+            clientID: clientID.trimmingCharacters(in: .whitespacesAndNewlines),
+            tenant: tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "common" : tenant.trimmingCharacters(in: .whitespacesAndNewlines),
+            scope: scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultScope : scope.trimmingCharacters(in: .whitespacesAndNewlines),
+            clientSecret: clientSecret.trimmingCharacters(in: .whitespacesAndNewlines),
+            refreshToken: refreshToken,
+            emailAddress: imapConfig.emailAddress,
+            imapAuthenticationMode: imapAuthenticationMode,
+            imapPassword: imapPassword,
+            imapServer: imapConfig.server,
+            imapPort: imapConfig.port
+        )
+
+        try persistAccount(account)
+    }
+
+    private func persistAccount(_ account: MailAccountProfile) throws {
+        if let index = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[index] = account
+        } else {
+            accounts.append(account)
+        }
+        selectedAccountID = account.id
+        applyAccount(account)
+        try persistAccountState()
+    }
+
+    private func persistAccountState() throws {
+        let payload = MailAccountStorePayload(selectedAccountID: selectedAccountID, accounts: accounts)
+        try store.saveAccountState(payload)
+    }
+
+    private func syncLegacyConfig(_ account: MailAccountProfile) throws {
+        try store.saveEnv(
+            clientID: account.clientID,
+            tenant: account.tenant,
+            scope: account.scope,
+            clientSecret: account.clientSecret.isEmpty ? nil : account.clientSecret,
+            refreshToken: account.refreshToken
+        )
+        if !account.refreshToken.isEmpty {
+            try store.writeCachedRefreshToken(account.refreshToken)
+        }
+    }
+
+    private func accountLooksUsable(_ account: MailAccountProfile) -> Bool {
+        if account.readMode == .imap {
+            if account.imapAuthenticationMode == .oauth2 {
+                return account.emailAddress.contains("@") && UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
+            }
+            return account.emailAddress.contains("@") && !account.imapPassword.isEmpty
+        }
+        return UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
+    }
+
+    private func normalizedGraphFolder() -> String {
+        let value = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "inbox" : value
+    }
+
+    private func normalizedIMAPMailbox() -> String {
+        let value = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty || value.lowercased() == "inbox" {
+            return "INBOX"
+        }
+        return value
     }
 
     private func validateClientID(_ value: String) throws {
@@ -540,28 +2004,30 @@ struct ContentView: View {
     var body: some View {
         HSplitView {
             SidebarView()
-                .frame(minWidth: 300, idealWidth: 330, maxWidth: 380)
+                .frame(minWidth: 330, idealWidth: 360, maxWidth: 420)
 
-            VStack(spacing: 0) {
-                ToolbarView()
+            VStack(spacing: 14) {
+                DashboardHeaderView()
                 if let error = model.errorMessage, !error.isEmpty {
-                    Text(error)
-                        .foregroundStyle(.red)
-                        .font(.callout)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Color.red.opacity(0.08))
+                    ErrorBanner(message: error)
                 }
 
                 HSplitView {
                     MessageListView()
-                        .frame(minWidth: 340, idealWidth: 430)
+                        .frame(minWidth: 380, idealWidth: 470)
                     MessageDetailView()
                         .frame(minWidth: 420)
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                )
             }
+            .padding(14)
+            .background(Color(nsColor: .controlBackgroundColor))
         }
-        .frame(minWidth: 980, minHeight: 640)
+        .frame(minWidth: 1080, minHeight: 700)
     }
 }
 
@@ -587,29 +2053,72 @@ struct SidebarView: View {
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("必要配置")
+                        Text("账号")
                             .font(.headline)
-                        TextField("Client ID", text: $model.clientID)
+                        Picker("当前账号", selection: $model.selectedAccountID) {
+                            ForEach(model.accounts) { account in
+                                Text(account.displayName).tag(account.id)
+                            }
+                        }
+                        .onChange(of: model.selectedAccountID) { _, newValue in
+                            model.selectAccount(id: newValue)
+                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                model.addAccount()
+                            } label: {
+                                Label("新增", systemImage: "plus")
+                            }
+                            Button(role: .destructive) {
+                                model.removeSelectedAccount()
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            .disabled(model.accounts.count <= 1)
+                        }
+                        TextField("账号名称", text: $model.accountName)
                             .textFieldStyle(.roundedBorder)
-                        SecureField(model.hasRefreshToken ? "Refresh Token（留空表示不修改）" : "Refresh Token", text: $model.refreshTokenInput)
-                            .textFieldStyle(.roundedBorder)
-                        if model.hasRefreshToken {
-                            Text("已保存 Refresh Token。留空不会覆盖现有 token。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        Picker("读取模式", selection: $model.readMode) {
+                            ForEach(MailReadMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if model.readMode == .graph {
+                            GraphCredentialFields()
+                        } else {
+                            IMAPCredentialFields()
                         }
 
                         DisclosureGroup("高级设置", isExpanded: $showAdvancedConfig) {
                             VStack(alignment: .leading, spacing: 10) {
-                                TextField("Tenant", text: $model.tenant)
-                                    .textFieldStyle(.roundedBorder)
-                                TextField("Scope", text: $model.scope)
-                                    .textFieldStyle(.roundedBorder)
-                                SecureField("Client Secret（可选）", text: $model.clientSecret)
-                                    .textFieldStyle(.roundedBorder)
-                                Text("通常保持默认即可。个人账号失败时可把 Tenant 改为 consumers。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if model.readMode == .graph {
+                                    TextField("Tenant", text: $model.tenant)
+                                        .textFieldStyle(.roundedBorder)
+                                    TextField("Scope", text: $model.scope)
+                                        .textFieldStyle(.roundedBorder)
+                                    SecureField("Client Secret（可选）", text: $model.clientSecret)
+                                        .textFieldStyle(.roundedBorder)
+                                    Text("通常保持默认即可。个人账号失败时可把 Tenant 改为 consumers。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    if model.imapAuthenticationMode == .oauth2 {
+                                        TextField("Tenant", text: $model.tenant)
+                                            .textFieldStyle(.roundedBorder)
+                                        SecureField("Client Secret（可选）", text: $model.clientSecret)
+                                            .textFieldStyle(.roundedBorder)
+                                    }
+                                    TextField("IMAP Server", text: $model.imapServer)
+                                        .textFieldStyle(.roundedBorder)
+                                    Stepper(value: $model.imapPort, in: 1...65535) {
+                                        Text("端口: \(model.imapPort)")
+                                    }
+                                    Text("IMAP 连接只使用 SSL/TLS。Outlook.com 还需要在网页设置中启用 IMAP。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                                 Button {
                                     model.openConfigFolder()
                                 } label: {
@@ -630,10 +2139,16 @@ struct SidebarView: View {
                         Text("读取")
                             .font(.headline)
                         Toggle("只看未读", isOn: $model.unreadOnly)
-                        Toggle("读取正文", isOn: $model.includeBody)
+                        Toggle("读取完整正文", isOn: $model.includeBody)
+                        Text("关闭时只读取邮件列表；打开后才读取详情页正文和 HTML 排版。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("打开邮件会在本机显示为已查看，不写回服务器已读状态。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         DisclosureGroup("更多读取选项", isExpanded: $showReadOptions) {
                             VStack(alignment: .leading, spacing: 10) {
-                                TextField("文件夹", text: $model.folder)
+                                TextField(model.readMode == .imap ? "文件夹，例如 INBOX 或 Junk" : "文件夹，例如 inbox", text: $model.folder)
                                     .textFieldStyle(.roundedBorder)
                                 Stepper(value: $model.top, in: 1...50) {
                                     Text("每页数量: \(model.top)")
@@ -641,10 +2156,18 @@ struct SidebarView: View {
                                 Stepper(value: $model.pages, in: 1...5) {
                                     Text("页数: \(model.pages)")
                                 }
+                                Toggle("加载远程图片", isOn: $model.allowRemoteImages)
+                                Text("默认关闭，避免邮件图片服务器记录你的打开行为。打开后需要重新读取邮件。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                             .padding(.top, 8)
                         }
-                        Button("读取邮件") { model.loadMessages() }
+                        Button {
+                            model.loadMessages()
+                        } label: {
+                            Label(model.isBusy ? "正在读取..." : "读取邮件列表", systemImage: model.isBusy ? "hourglass" : "tray.and.arrow.down")
+                        }
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut("r", modifiers: [.command])
                             .disabled(model.isBusy)
@@ -660,6 +2183,97 @@ struct SidebarView: View {
             .padding(18)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+struct GraphCredentialFields: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Client ID", text: $model.clientID)
+                .textFieldStyle(.roundedBorder)
+            SecretField(
+                placeholder: "Refresh Token",
+                text: $model.refreshTokenInput,
+                isRevealed: $model.showRefreshToken,
+                revealHelp: "显示 Refresh Token",
+                hideHelp: "隐藏 Refresh Token"
+            )
+            Text("Graph 使用 Client ID + Refresh Token + Mail.Read。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct IMAPCredentialFields: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("认证方式", selection: $model.imapAuthenticationMode) {
+                ForEach(IMAPAuthenticationMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            TextField("邮箱地址", text: $model.emailAddress)
+                .textFieldStyle(.roundedBorder)
+            if model.imapAuthenticationMode == .oauth2 {
+                TextField("Client ID", text: $model.clientID)
+                    .textFieldStyle(.roundedBorder)
+                SecretField(
+                    placeholder: "Refresh Token",
+                    text: $model.refreshTokenInput,
+                    isRevealed: $model.showRefreshToken,
+                    revealHelp: "显示 Refresh Token",
+                    hideHelp: "隐藏 Refresh Token"
+                )
+                Text("Microsoft 邮箱推荐。Refresh Token 必须包含 IMAP.AccessAsUser.All 授权。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                SecretField(
+                    placeholder: "邮箱密码 / 应用专用密码",
+                    text: $model.imapPassword,
+                    isRevealed: $model.showIMAPPassword,
+                    revealHelp: "显示 IMAP 密码",
+                    hideHelp: "隐藏 IMAP 密码"
+                )
+                Text("仅适用于仍允许密码登录的邮箱服务。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct SecretField: View {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isRevealed: Bool
+    let revealHelp: String
+    let hideHelp: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isRevealed {
+                TextField(placeholder, text: $text)
+                    .textFieldStyle(.roundedBorder)
+            } else {
+                SecureField(placeholder, text: $text)
+                    .textFieldStyle(.roundedBorder)
+            }
+            Button {
+                isRevealed.toggle()
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.borderless)
+            .help(isRevealed ? hideHelp : revealHelp)
+        }
     }
 }
 
@@ -687,24 +2301,96 @@ struct MicrosoftMark: View {
     }
 }
 
-struct ToolbarView: View {
+struct DashboardHeaderView: View {
     @EnvironmentObject private var model: MailViewModel
 
     var body: some View {
-        HStack {
-            Text(model.messages.isEmpty ? "邮件" : "邮件 \(model.messages.count)")
-                .font(.headline)
-            Spacer()
-            if model.isBusy {
-                ProgressView()
-                    .controlSize(.small)
-            }
-            Button("刷新") { model.loadMessages() }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("邮件控制台")
+                        .font(.title3.weight(.semibold))
+                    Text(model.selectedAccountDisplay)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if model.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button {
+                    model.loadMessages()
+                } label: {
+                    Label(model.isBusy ? "正在读取..." : "读取邮件列表", systemImage: model.isBusy ? "hourglass" : "tray.and.arrow.down")
+                }
+                .buttonStyle(.borderedProminent)
                 .disabled(model.isBusy)
+            }
+            HStack(spacing: 10) {
+                StatTile(title: "模式", value: model.readModeLabel, systemImage: model.readMode == .graph ? "network" : "tray.and.arrow.down")
+                StatTile(title: "邮件", value: "\(model.messages.count)", systemImage: "envelope")
+                StatTile(title: "未查看", value: "\(model.unreadCount)", systemImage: "envelope.badge")
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(14)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+        )
+    }
+}
+
+struct StatTile: View {
+    let title: String
+    let value: String
+    let systemImage: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 26, height: 26)
+                .background(Color.accentColor.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+struct ErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+            Text(message)
+                .foregroundStyle(.red)
+                .font(.callout)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.red.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 
@@ -712,32 +2398,73 @@ struct MessageListView: View {
     @EnvironmentObject private var model: MailViewModel
 
     var body: some View {
-        List(selection: $model.selectedMessageID) {
-            ForEach(model.messages) { message in
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(message.subject)
-                        .font(message.isRead ? .body : .body.weight(.semibold))
-                        .lineLimit(1)
-                    Text("\(message.receivedDateTime)  |  \(message.sender)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if !message.bodyPreview.isEmpty {
-                        Text(message.bodyPreview)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
-                .padding(.vertical, 5)
-                .tag(Optional(message.id))
-            }
-        }
-        .overlay {
+        ZStack {
+            Color(nsColor: .windowBackgroundColor)
             if model.messages.isEmpty {
-                ContentUnavailableView("没有邮件", systemImage: "tray", description: Text("点击“读取邮件”后会显示结果。"))
+                ContentUnavailableView("没有邮件", systemImage: "tray", description: Text("点击右上角“读取邮件列表”后会显示结果。"))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(model.messages) { message in
+                            MessageRow(
+                                message: message,
+                                isSelected: model.selectedMessageID == message.id,
+                                isUnread: model.isUnread(message)
+                            )
+                            .onTapGesture {
+                                model.selectMessage(id: message.id)
+                            }
+                        }
+                    }
+                    .padding(10)
+                }
             }
         }
+    }
+}
+
+struct MessageRow: View {
+    let message: MailMessage
+    let isSelected: Bool
+    let isUnread: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isUnread ? Color.accentColor : Color.secondary.opacity(0.28))
+                    .frame(width: 8, height: 8)
+                Text(message.subject)
+                    .font(isUnread ? .body.weight(.semibold) : .body)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 7) {
+                Text(message.receivedUTC8Text)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(message.senderText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if !message.previewText.isEmpty {
+                Text(message.previewText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 
@@ -747,36 +2474,164 @@ struct MessageDetailView: View {
     var body: some View {
         Group {
             if let message = model.selectedMessage {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(message.subject)
-                            .font(.title2.weight(.semibold))
-                            .textSelection(.enabled)
-                        Text("\(message.receivedDateTime)  |  \(message.sender)  |  \(message.isRead ? "read" : "unread")")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-
-                        if !message.webLink.isEmpty {
-                            Button("在 Outlook 打开") {
-                                model.openSelectedInOutlook()
-                            }
-                        }
-
-                        Divider()
-
-                        Text(message.body.isEmpty ? (message.bodyPreview.isEmpty ? "没有正文内容。勾选“读取正文”后重新读取可获取更多内容。" : message.bodyPreview) : message.body)
-                            .font(.body)
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
+                VStack(spacing: 0) {
+                    detailHeader(for: message)
+                    Divider()
+                    detailBody(for: message)
                 }
+                .background(Color(nsColor: .windowBackgroundColor))
             } else {
-                ContentUnavailableView("选择一封邮件", systemImage: "envelope.open", description: Text("读取邮件后，在左侧选择一封查看详情。"))
+                ContentUnavailableView("选择一封邮件", systemImage: "envelope.open", description: Text("读取邮件列表后，在左侧选择一封查看详情。"))
             }
         }
+    }
+
+    private func detailHeader(for message: MailMessage) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(message.subject)
+                    .font(.title2.weight(.semibold))
+                    .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Chip(text: model.readStatusText(for: message), color: model.isUnread(message) ? .blue : .secondary)
+                    Text(message.receivedUTC8Text)
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Text(message.senderText)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+            if !message.webLink.isEmpty {
+                Button {
+                    model.openSelectedInOutlook()
+                } label: {
+                    Label("Outlook", systemImage: "arrow.up.forward.app")
+                }
+            }
+        }
+        .padding(18)
+    }
+
+    @ViewBuilder
+    private func detailBody(for message: MailMessage) -> some View {
+        if !message.bodyHTML.isEmpty {
+            SafeHTMLMailView(html: message.bodyHTML)
+                .id(message.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            plainTextBody(for: message)
+        }
+    }
+
+    private func plainTextBody(for message: MailMessage) -> some View {
+        let displayedBody = message.body.isEmpty ? MailMIME.compactText(message.bodyPreview, limit: 600) : message.body
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("内容")
+                    .font(.headline)
+                Text(displayedBody.isEmpty ? "没有正文内容。勾选“读取完整正文”后重新读取可查看详情正文。" : displayedBody)
+                    .font(.body)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+        }
+    }
+}
+
+struct SafeHTMLMailView: NSViewRepresentable {
+    let html: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
+        webView.underPageBackgroundColor = NSColor.textBackgroundColor
+        webView.allowsMagnification = true
+        load(html, in: webView, coordinator: context.coordinator)
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        guard context.coordinator.loadedHTML != html else {
+            return
+        }
+        load(html, in: webView, coordinator: context.coordinator)
+    }
+
+    private func load(_ html: String, in webView: WKWebView, coordinator: Coordinator) {
+        coordinator.loadedHTML = html
+        let document = """
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            html, body { margin: 0; padding: 0; background: #ffffff; color: #202124; }
+            body { padding: 20px; overflow-wrap: anywhere; }
+            img { max-width: 100% !important; height: auto !important; }
+            img:not([src]), img[src=""] { display: none !important; }
+            table { max-width: 100% !important; }
+            a { color: #0969da; }
+          </style>
+        </head>
+        <body>\(html)</body>
+        </html>
+        """
+        webView.loadHTMLString(document, baseURL: nil)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var loadedHTML = ""
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard navigationAction.navigationType == .linkActivated,
+                  let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+
+            let allowedSchemes = ["http", "https", "mailto"]
+            if let scheme = url.scheme?.lowercased(), allowedSchemes.contains(scheme) {
+                NSWorkspace.shared.open(url)
+            }
+            decisionHandler(.cancel)
+        }
+    }
+}
+
+struct Chip: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .foregroundStyle(color)
+            .background(color.opacity(0.12))
+            .clipShape(Capsule())
     }
 }
 
@@ -791,7 +2646,7 @@ struct NativeMailReaderApp: App {
         }
         .commands {
             CommandGroup(after: .newItem) {
-                Button("读取邮件") { model.loadMessages() }
+                Button("读取邮件列表") { model.loadMessages() }
                     .keyboardShortcut("r", modifiers: [.command])
                 Button("打开配置文件") { model.openConfigFolder() }
             }

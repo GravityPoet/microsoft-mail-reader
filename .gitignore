@@ -1,5 +1,6 @@
 .env
 .ms-mail-token-cache.json
+.mail-accounts.json
 *.pyc
 __pycache__/
 .venv-build/

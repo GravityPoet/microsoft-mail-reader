@@ -2,7 +2,7 @@
 
 ## Supported Scope
 
-This project is a local-only Microsoft Graph mail reader. It should not be deployed as a public web service without additional authentication, authorization, logging, and secret-management review.
+This project is a local-only mail reader. The native app supports Microsoft Graph and IMAP read modes; the Python CLI and optional local web UI use Microsoft Graph. It should not be deployed as a public web service without additional authentication, authorization, logging, and secret-management review.
 
 ## Reporting a Vulnerability
 
@@ -15,15 +15,19 @@ For private reports, contact the repository owner through GitHub.
 Do not commit:
 
 - `.env`
+- `.mail-accounts.json`
 - `.ms-mail-token-cache.json`
 - access tokens
 - refresh tokens
+- IMAP passwords or app-specific passwords
 - client secrets
 - mailbox exports containing private data
 
 ## Security Model
 
 - The native app stores config under `~/Library/Application Support/Microsoft Mail Reader/`.
+- Native multi-account profiles are stored locally in `.mail-accounts.json` with user-only permissions. This file can contain refresh tokens and IMAP passwords; short-lived OAuth access tokens are not persisted.
 - The Python scripts read config from `.env` by default.
 - The optional web UI binds only to `127.0.0.1`.
 - The project does not send mail, delete mail, or mark mail as read.
+- IMAP OAuth2 credentials are sent only to Microsoft identity and the configured IMAP server. Password mode should be used only with a trusted server that explicitly supports password or app-password authentication.

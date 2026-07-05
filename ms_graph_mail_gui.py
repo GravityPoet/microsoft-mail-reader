@@ -629,6 +629,25 @@ def index_html(session_token: str, env_file: Path) -> str:
       text-overflow: ellipsis;
       white-space: nowrap;
     }}
+    .meta-row {{
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+    }}
+    .meta-row .time {{
+      flex: none;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }}
+    .meta-row .sender {{
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }}
     .preview {{
       color: var(--muted);
       font-size: 13px;
@@ -656,6 +675,15 @@ def index_html(session_token: str, env_file: Path) -> str:
       font-size: 24px;
       line-height: 1.25;
       letter-spacing: 0;
+    }}
+    .detail-meta {{
+      display: grid;
+      gap: 4px;
+      color: var(--muted);
+      font-size: 13px;
+    }}
+    .detail-meta .time {{
+      font-variant-numeric: tabular-nums;
     }}
     .detail-body {{
       margin-top: 18px;
@@ -762,8 +790,8 @@ def index_html(session_token: str, env_file: Path) -> str:
               </div>
             </div>
             <label class="check"><input id="unreadOnly" type="checkbox">只看未读</label>
-            <label class="check"><input id="includeBody" type="checkbox">读取正文</label>
-            <button id="loadMessages" class="primary" type="button">读取邮件</button>
+            <label class="check"><input id="includeBody" type="checkbox" checked>读取完整正文</label>
+            <button id="loadMessages" class="primary" type="button">读取邮件列表</button>
           </section>
           <section class="panel panel-pad">
             <div class="note">
@@ -785,7 +813,7 @@ def index_html(session_token: str, env_file: Path) -> str:
   </div>
   <script>
     const SESSION = "{escaped_token}";
-    const state = {{ messages: [], activeIndex: -1 }};
+    const state = {{ messages: [], activeIndex: -1, viewedIds: new Set() }};
     const elements = {{
       statusBadge: document.getElementById("statusBadge"),
       statusText: document.getElementById("statusText"),
@@ -813,6 +841,49 @@ def index_html(session_token: str, env_file: Path) -> str:
 
     function setText(node, value) {{
       node.textContent = value == null ? "" : String(value);
+    }}
+
+    function pad2(value) {{
+      return String(value).padStart(2, "0");
+    }}
+
+    function formatUtc8DateTime(value) {{
+      if (!value) {{
+        return "时间未知";
+      }}
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) {{
+        return value;
+      }}
+      const utc8Date = new Date(date.getTime() + 8 * 60 * 60 * 1000);
+      const year = utc8Date.getUTCFullYear();
+      const month = pad2(utc8Date.getUTCMonth() + 1);
+      const day = pad2(utc8Date.getUTCDate());
+      const hour = pad2(utc8Date.getUTCHours());
+      const minute = pad2(utc8Date.getUTCMinutes());
+      return `UTC+8 ${{year}}-${{month}}-${{day}} ${{hour}}:${{minute}}`;
+    }}
+
+    function messageKey(message, index) {{
+      return message.id || String(index);
+    }}
+
+    function markViewed(index) {{
+      const message = state.messages[index];
+      if (message && message.isRead === false) {{
+        state.viewedIds.add(messageKey(message, index));
+      }}
+    }}
+
+    function isUnread(message, index) {{
+      return message.isRead === false && !state.viewedIds.has(messageKey(message, index));
+    }}
+
+    function readStatusText(message, index) {{
+      if (message.isRead) {{
+        return "已读";
+      }}
+      return isUnread(message, index) ? "未读" : "本机已查看";
     }}
 
     function showError(message) {{
@@ -949,14 +1020,16 @@ def index_html(session_token: str, env_file: Path) -> str:
           }})
         }});
         state.messages = data.messages || [];
+        state.viewedIds = new Set();
         state.activeIndex = state.messages.length ? 0 : -1;
+        markViewed(state.activeIndex);
         renderList();
         renderDetail();
       }} catch (error) {{
         showError(error.message);
       }} finally {{
         elements.loadMessages.disabled = false;
-        elements.loadMessages.textContent = "读取邮件";
+        elements.loadMessages.textContent = "读取邮件列表";
       }}
     }}
 
@@ -972,9 +1045,10 @@ def index_html(session_token: str, env_file: Path) -> str:
       state.messages.forEach((message, index) => {{
         const button = document.createElement("button");
         button.type = "button";
-        button.className = `message-item ${{message.isRead ? "" : "unread"}} ${{index === state.activeIndex ? "active" : ""}}`;
+        button.className = `message-item ${{isUnread(message, index) ? "unread" : ""}} ${{index === state.activeIndex ? "active" : ""}}`;
         button.addEventListener("click", () => {{
           state.activeIndex = index;
+          markViewed(index);
           renderList();
           renderDetail();
         }});
@@ -982,8 +1056,14 @@ def index_html(session_token: str, env_file: Path) -> str:
         subject.className = "subject";
         subject.textContent = message.subject || "(no subject)";
         const meta = document.createElement("div");
-        meta.className = "meta";
-        meta.textContent = `${{message.receivedDateTime || ""}} | ${{message.from || ""}}`;
+        meta.className = "meta-row";
+        const time = document.createElement("span");
+        time.className = "time";
+        time.textContent = formatUtc8DateTime(message.receivedDateTime);
+        const sender = document.createElement("span");
+        sender.className = "sender";
+        sender.textContent = message.from || "发件人未知";
+        meta.append(time, sender);
         const preview = document.createElement("div");
         preview.className = "preview";
         preview.textContent = message.bodyPreview || "";
@@ -1005,8 +1085,15 @@ def index_html(session_token: str, env_file: Path) -> str:
       const title = document.createElement("h1");
       title.textContent = message.subject || "(no subject)";
       const meta = document.createElement("div");
-      meta.className = "note";
-      meta.textContent = `${{message.receivedDateTime || ""}} | ${{message.from || ""}} | ${{message.isRead ? "read" : "unread"}}`;
+      meta.className = "detail-meta";
+      const time = document.createElement("div");
+      time.className = "time";
+      time.textContent = formatUtc8DateTime(message.receivedDateTime);
+      const sender = document.createElement("div");
+      sender.textContent = message.from || "发件人未知";
+      const status = document.createElement("div");
+      status.textContent = readStatusText(message, state.activeIndex);
+      meta.append(time, sender, status);
       const actions = document.createElement("div");
       actions.className = "row-wrap";
       actions.style.marginTop = "12px";
@@ -1021,7 +1108,7 @@ def index_html(session_token: str, env_file: Path) -> str:
       }}
       const body = document.createElement("div");
       body.className = "detail-body";
-      body.textContent = message.body || message.bodyPreview || "没有正文内容。勾选“读取正文”后重新读取可获取更多内容。";
+      body.textContent = message.body || message.bodyPreview || "没有正文内容。勾选“读取完整正文”后重新读取可查看详情正文。";
       elements.detail.append(title, meta, actions, body);
     }}
 
