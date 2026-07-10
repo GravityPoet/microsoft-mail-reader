@@ -421,6 +421,22 @@ struct AutomaticReadPolicy {
     }
 }
 
+struct AccountNamePolicy {
+    static let maximumLength = 80
+
+    static func normalized(_ value: String) -> String? {
+        let cleanName = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty,
+              cleanName.count <= maximumLength,
+              !cleanName.contains("\n"),
+              !cleanName.contains("\r"),
+              !cleanName.contains("\0") else {
+            return nil
+        }
+        return cleanName
+    }
+}
+
 final class ConfigStore {
     let appSupportDirectory: URL
     let envFile: URL
@@ -1696,6 +1712,10 @@ final class MailViewModel: ObservableObject {
         selectedAccount?.displayName ?? (accountName.isEmpty ? "未命名账号" : accountName)
     }
 
+    var selectedAccountRenameValue: String {
+        AccountNamePolicy.normalized(accountName) ?? selectedAccountDisplay
+    }
+
     private var selectedAccount: MailAccountProfile? {
         accounts.first(where: { $0.id == selectedAccountID })
     }
@@ -1763,6 +1783,31 @@ final class MailViewModel: ObservableObject {
             try persistAccountState()
             statusText = "已新增账号，填写后点击“保存并验证”"
         } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func renameSelectedAccount(to newName: String) {
+        guard let cleanName = AccountNamePolicy.normalized(newName) else {
+            errorMessage = "账号名称不能为空，且不能超过 \(AccountNamePolicy.maximumLength) 个字符"
+            return
+        }
+        guard let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+            errorMessage = "没有可重命名的账号"
+            return
+        }
+
+        let previousAccount = accounts[index]
+        let previousName = accountName
+        accounts[index].name = cleanName
+        accountName = cleanName
+        do {
+            try persistAccountState()
+            errorMessage = nil
+            statusText = "账号已重命名为：\(cleanName)"
+        } catch {
+            accounts[index] = previousAccount
+            accountName = previousName
             errorMessage = error.localizedDescription
         }
     }
@@ -2482,10 +2527,12 @@ struct SidebarView: View {
     @EnvironmentObject private var model: MailViewModel
     @State private var showAdvancedConfig = false
     @State private var showReadOptions = false
+    @State private var showRenameAccount = false
+    @State private var renameDraft = ""
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+        sidebarScrollView { viewportHeight in
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .center, spacing: 11) {
                     MicrosoftMark()
                         .frame(width: 30, height: 30)
@@ -2499,6 +2546,8 @@ struct SidebarView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 2)
+
+                Spacer(minLength: 14)
 
                 SidebarSection(title: "账号与连接", systemImage: "person.crop.circle") {
                     VStack(alignment: .leading, spacing: 12) {
@@ -2517,6 +2566,15 @@ struct SidebarView: View {
                                 Label("新增", systemImage: "plus")
                             }
                             .buttonStyle(.bordered)
+                            Button {
+                                renameDraft = model.selectedAccountRenameValue
+                                showRenameAccount = true
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                                    .labelStyle(.iconOnly)
+                            }
+                            .buttonStyle(.bordered)
+                            .help("重命名当前账号…")
                             Button(role: .destructive) {
                                 model.removeSelectedAccount()
                             } label: {
@@ -2527,8 +2585,6 @@ struct SidebarView: View {
                             .help("删除当前账号")
                             Spacer(minLength: 0)
                         }
-                        TextField("账号名称", text: $model.accountName)
-                            .textFieldStyle(.roundedBorder)
                         switch model.readPreference {
                         case .automatic:
                             AutomaticCredentialFields()
@@ -2594,6 +2650,8 @@ struct SidebarView: View {
                     }
                 }
 
+                Spacer(minLength: 14)
+
                 SidebarSection(title: "读取选项", systemImage: "slider.horizontal.3") {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("只看未读", isOn: $model.unreadOnly)
@@ -2631,6 +2689,8 @@ struct SidebarView: View {
                     }
                 }
 
+                Spacer(minLength: 14)
+
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: model.isBusy ? "arrow.triangle.2.circlepath" : "checkmark.circle")
                         .foregroundStyle(model.isBusy ? Color.accentColor : Color.secondary)
@@ -2648,6 +2708,11 @@ struct SidebarView: View {
                         .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
                 )
             }
+            .frame(
+                maxWidth: .infinity,
+                minHeight: max(0, viewportHeight - 32),
+                alignment: .topLeading
+            )
             .padding(16)
         }
         .background(
@@ -2657,6 +2722,27 @@ struct SidebarView: View {
                 endPoint: .bottomTrailing
             )
         )
+        .alert("重命名账号", isPresented: $showRenameAccount) {
+            TextField("账号名称", text: $renameDraft)
+            Button("取消", role: .cancel) {}
+            Button("重命名") {
+                model.renameSelectedAccount(to: renameDraft)
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(AccountNamePolicy.normalized(renameDraft) == nil)
+        } message: {
+            Text("名称仅用于本机区分账号。")
+        }
+    }
+
+    private func sidebarScrollView<Content: View>(
+        @ViewBuilder content: @escaping (CGFloat) -> Content
+    ) -> some View {
+        GeometryReader { geometry in
+            ScrollView {
+                content(geometry.size.height)
+            }
+        }
     }
 }
 

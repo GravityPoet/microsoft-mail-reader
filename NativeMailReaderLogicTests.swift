@@ -87,6 +87,14 @@ struct NativeMailReaderLogicTests {
         let encodedObject = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         try expect(encodedObject?["readPreference"] as? String == "automatic", "新配置必须持久化自动偏好")
 
+        try expect(AccountNamePolicy.normalized("  工作邮箱  ") == "工作邮箱", "账号名称应去除首尾空格")
+        try expect(AccountNamePolicy.normalized("   ") == nil, "账号名称不能为空")
+        try expect(AccountNamePolicy.normalized("工作\n邮箱") == nil, "账号名称不能包含换行")
+        try expect(
+            AccountNamePolicy.normalized(String(repeating: "a", count: AccountNamePolicy.maximumLength + 1)) == nil,
+            "账号名称必须限制长度"
+        )
+
         print("NativeMailReaderLogicTests: \(passed) passed")
     }
 

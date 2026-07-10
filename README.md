@@ -11,7 +11,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 ## Features
 
 - Native macOS SwiftUI app window.
-- Native app account profiles for switching between multiple Microsoft accounts.
+- Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
 - Automatic native read routing: reuse the last successful mode, fall back only for permission mismatches, and keep Graph/IMAP overrides in Advanced Settings.
 - IMAP over SSL/TLS with OAuth2 or password authentication.
 - Python CLI for scripted reads.

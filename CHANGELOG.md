@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an explicit local account rename action with a native text-entry dialog.
 - Added safe automatic Graph/IMAP selection, last-success reuse, permission-only fallback, and Advanced Settings overrides.
 - Fixed first-load IMAP failures by retrying one transient cold-connection error without retrying rejected credentials.
 - Added native inbox refresh on launch, foreground activation, and every 60 seconds while active.
