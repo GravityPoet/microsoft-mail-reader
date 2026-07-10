@@ -406,6 +406,7 @@ struct MicrosoftAPIErrorClassifier {
             "aadsts65001",
             "consent required",
             "has not consented",
+            "grant the client application access to the requested scope",
             "insufficient privileges",
             "insufficient scope"
         ]

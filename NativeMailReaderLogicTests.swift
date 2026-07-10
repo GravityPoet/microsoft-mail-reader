@@ -42,6 +42,14 @@ struct NativeMailReaderLogicTests {
             MicrosoftAPIErrorClassifier.disposition(
                 statusCode: 400,
                 code: "invalid_grant",
+                message: "AADSTS70000: The request was denied because one or more scopes requested are unauthorized or expired. The user must first sign in and grant the client application access to the requested scope."
+            ) == .modeUnavailable,
+            "未授权当前 scope 应允许自动尝试另一种读取方式"
+        )
+        try expect(
+            MicrosoftAPIErrorClassifier.disposition(
+                statusCode: 400,
+                code: "invalid_grant",
                 message: "AADSTS70000: The grant is expired"
             ) == .authentication,
             "过期授权不能被误判为协议不匹配"
