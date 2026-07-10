@@ -4,7 +4,7 @@
 
 独立第三方工具，与 Microsoft 无隶属、授权或背书关系。
 
-Microsoft Mail Reader is a local-only mailbox reader. The native macOS app supports Microsoft Graph and IMAP read modes; the Python CLI and optional local web UI continue to use Microsoft Graph.
+Microsoft Mail Reader is a local-only mailbox reader. The native macOS app automatically selects Microsoft Graph or IMAP and keeps manual overrides in Advanced Settings; the Python CLI and optional local web UI continue to use Microsoft Graph.
 
 The app only reads mail. It does not send mail, delete messages, or mark messages as read.
 
@@ -12,12 +12,14 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 
 - Native macOS SwiftUI app window.
 - Native app account profiles for switching between multiple Microsoft accounts.
-- Native app read modes: Microsoft Graph or IMAP over SSL/TLS with OAuth2 or password authentication.
+- Automatic native read routing: reuse the last successful mode, fall back only for permission mismatches, and keep Graph/IMAP overrides in Advanced Settings.
+- IMAP over SSL/TLS with OAuth2 or password authentication.
 - Python CLI for scripted reads.
 - Optional local web UI bound to `127.0.0.1`.
 - Reads inbox or another Graph mail folder.
 - Reads inbox or another IMAP mail folder.
 - Supports unread-only reads, body previews, full text body reads, pagination, and JSON output.
+- Automatically refreshes the native inbox on launch, when the app returns to the foreground, and every 60 seconds while active.
 - Stores refresh token cache locally with `0600` permissions.
 
 ## Requirements
@@ -103,6 +105,8 @@ Launch the installed app:
 open "/Applications/Microsoft Mail Reader.app"
 ```
 
+The native app defaults to automatic routing. OAuth2 accounts reuse the last successful protocol and switch only when Microsoft reports that the required mail permission is unavailable. Password authentication always uses IMAP. An email address is optional for Graph but required before automatic mode can fall back to IMAP.
+
 ## Python CLI
 
 Read recent inbox messages:
@@ -153,6 +157,13 @@ Run syntax checks:
 
 ```bash
 python3 -m py_compile ms_graph_mail_reader.py ms_graph_mail_gui.py
+```
+
+Run native routing tests:
+
+```bash
+xcrun swiftc -D MAIL_READER_LOGIC_TESTS -parse-as-library NativeMailReaderApp.swift NativeMailReaderLogicTests.swift -o /tmp/microsoft-mail-reader-logic-tests
+/tmp/microsoft-mail-reader-logic-tests
 ```
 
 Build the native app:

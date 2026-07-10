@@ -8,6 +8,13 @@ Run Python syntax checks:
 python3 -m py_compile ms_graph_mail_reader.py ms_graph_mail_gui.py
 ```
 
+Run native routing tests:
+
+```bash
+xcrun swiftc -D MAIL_READER_LOGIC_TESTS -parse-as-library NativeMailReaderApp.swift NativeMailReaderLogicTests.swift -o /tmp/microsoft-mail-reader-logic-tests
+/tmp/microsoft-mail-reader-logic-tests
+```
+
 Build the native macOS app without installing it:
 
 ```bash

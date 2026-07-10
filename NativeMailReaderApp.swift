@@ -14,6 +14,16 @@ private let defaultIMAPServer = "outlook.office365.com"
 private let defaultIMAPPort = 993
 private let placeholderClientID = "00000000-0000-0000-0000-000000000000"
 private let placeholderRefreshToken = "PASTE_REFRESH_TOKEN_HERE"
+private let automaticRefreshInterval: TimeInterval = 60
+private let automaticRefreshTimer = Timer.publish(every: automaticRefreshInterval, on: .main, in: .common).autoconnect()
+
+private func runtimeCredential(_ value: String) -> String {
+    value
+}
+
+private func optionalRuntimeCredential(_ value: String) -> String? {
+    value.isEmpty ? nil : value
+}
 
 enum MailReadMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case graph
@@ -27,6 +37,25 @@ enum MailReadMode: String, Codable, CaseIterable, Identifiable, Sendable {
             return "Graph"
         case .imap:
             return "IMAP"
+        }
+    }
+}
+
+enum MailReadPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case automatic
+    case graph
+    case imap
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .automatic:
+            return "自动"
+        case .graph:
+            return "仅 Graph"
+        case .imap:
+            return "仅 IMAP"
         }
     }
 }
@@ -75,6 +104,7 @@ struct IMAPConfig: Sendable {
 struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
     var id: String
     var name: String
+    var readPreference: MailReadPreference
     var readMode: MailReadMode
     var clientID: String
     var tenant: String
@@ -92,7 +122,7 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         if !cleanName.isEmpty {
             return cleanName
         }
-        if readMode == .imap && !emailAddress.isEmpty {
+        if !emailAddress.isEmpty {
             return emailAddress
         }
         return clientID.isEmpty ? "未命名账号" : String(clientID.prefix(8))
@@ -101,6 +131,7 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
     init(
         id: String,
         name: String,
+        readPreference: MailReadPreference = .automatic,
         readMode: MailReadMode = .graph,
         clientID: String,
         tenant: String,
@@ -115,6 +146,7 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
     ) {
         self.id = id
         self.name = name
+        self.readPreference = readPreference
         self.readMode = readMode
         self.clientID = clientID
         self.tenant = tenant
@@ -131,6 +163,7 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id
         case name
+        case readPreference
         case readMode
         case clientID
         case tenant
@@ -148,6 +181,7 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
+        readPreference = try container.decodeIfPresent(MailReadPreference.self, forKey: .readPreference) ?? .automatic
         readMode = try container.decodeIfPresent(MailReadMode.self, forKey: .readMode) ?? .graph
         clientID = try container.decodeIfPresent(String.self, forKey: .clientID) ?? ""
         tenant = try container.decodeIfPresent(String.self, forKey: .tenant) ?? "common"
@@ -291,12 +325,99 @@ struct GraphBody: Decodable, Sendable {
 enum MailReaderError: LocalizedError {
     case config(String)
     case api(String)
+    case authentication(String)
+    case modeUnavailable(String)
 
     var errorDescription: String? {
         switch self {
-        case .config(let message), .api(let message):
+        case .config(let message), .api(let message), .authentication(let message), .modeUnavailable(let message):
             return message
         }
+    }
+
+    var allowsAutomaticFallback: Bool {
+        if case .modeUnavailable = self {
+            return true
+        }
+        return false
+    }
+
+    var pausesAutomaticRefresh: Bool {
+        switch self {
+        case .config, .authentication, .modeUnavailable:
+            return true
+        case .api:
+            return false
+        }
+    }
+}
+
+enum MicrosoftAPIErrorDisposition: Equatable, Sendable {
+    case authentication
+    case modeUnavailable
+    case api
+}
+
+struct MicrosoftAPIErrorClassifier {
+    static func disposition(statusCode: Int, code: String, message: String) -> MicrosoftAPIErrorDisposition {
+        let normalizedCode = code.lowercased()
+        let normalizedMessage = message.lowercased()
+        let permissionCodes: Set<String> = [
+            "consent_required",
+            "insufficient_scope",
+            "invalid_scope",
+            "authorization_requestdenied",
+            "erroraccessdenied",
+            "accessdenied",
+            "mailboxnotenabledforrestapi"
+        ]
+        let consentSignals = [
+            "aadsts65001",
+            "consent required",
+            "has not consented",
+            "insufficient privileges",
+            "insufficient scope"
+        ]
+
+        if permissionCodes.contains(normalizedCode)
+            || normalizedMessage.contains("aadsts70011")
+            || consentSignals.contains(where: normalizedMessage.contains) {
+            return .modeUnavailable
+        }
+
+        let authenticationCodes: Set<String> = [
+            "invalid_grant",
+            "invalid_client",
+            "invalidauthenticationtoken",
+            "interaction_required",
+            "login_required",
+            "unauthorized_client"
+        ]
+        if statusCode == 401 || authenticationCodes.contains(normalizedCode) {
+            return .authentication
+        }
+
+        return .api
+    }
+}
+
+struct AutomaticReadPolicy {
+    static func initialMode(
+        authenticationMode: IMAPAuthenticationMode,
+        lastSuccessfulMode: MailReadMode,
+        hasIMAPEmail: Bool
+    ) -> MailReadMode {
+        if authenticationMode == .password {
+            return .imap
+        }
+        if lastSuccessfulMode == .imap && hasIMAPEmail {
+            return .imap
+        }
+        return .graph
+    }
+
+    static func shouldFallback(after error: MailReaderError) -> Bool {
+        error.allowsAutomaticFallback
     }
 }
 
@@ -580,32 +701,51 @@ struct GraphClient {
             throw MailReaderError.api("网络响应不是 HTTP")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw MailReaderError.api(parseAPIError(data, statusCode: http.statusCode))
+            throw parseAPIError(data, statusCode: http.statusCode)
         }
         return data
     }
 
-    private static func parseAPIError(_ data: Data, statusCode: Int) -> String {
+    private static func parseAPIError(_ data: Data, statusCode: Int) -> MailReaderError {
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let error = object["error"] as? [String: Any] {
-                let code = error["code"] ?? error["error"] ?? "error"
-                let message = error["message"] ?? error["error_description"] ?? "no message"
-                return friendlyAPIError(statusCode: statusCode, code: "\(code)", message: "\(message)")
+                let code = "\(error["code"] ?? error["error"] ?? "error")"
+                let message = "\(error["message"] ?? error["error_description"] ?? "no message")"
+                return typedAPIError(statusCode: statusCode, code: code, message: message)
             }
             if let error = object["error"] as? String {
                 let description = object["error_description"] as? String ?? "no description"
-                return friendlyAPIError(statusCode: statusCode, code: error, message: description)
+                return typedAPIError(statusCode: statusCode, code: error, message: description)
             }
         }
         let body = String(data: data, encoding: .utf8) ?? ""
-        return "HTTP \(statusCode): \(body.prefix(500))"
+        return .api("HTTP \(statusCode): \(body.prefix(500))")
+    }
+
+    private static func typedAPIError(statusCode: Int, code: String, message: String) -> MailReaderError {
+        let friendly = friendlyAPIError(statusCode: statusCode, code: code, message: message)
+        switch MicrosoftAPIErrorClassifier.disposition(statusCode: statusCode, code: code, message: message) {
+        case .authentication:
+            return .authentication(friendly)
+        case .modeUnavailable:
+            return .modeUnavailable(friendly)
+        case .api:
+            return .api(friendly)
+        }
     }
 
     private static func friendlyAPIError(statusCode: Int, code: String, message: String) -> String {
         if code == "invalid_grant" && message.contains("AADSTS70000") {
             return [
-                "HTTP \(statusCode): Microsoft 登录授权已失效，或 Refresh Token 不包含当前读取模式请求的权限。",
-                "请用同一个 Client ID 重新登录并授权对应 Scope，再换用新的 Refresh Token。Graph 需要 Mail.Read，IMAP 需要 IMAP.AccessAsUser.All。",
+                "HTTP \(statusCode): Microsoft 登录授权已失效。",
+                "请用同一个 Client ID 重新登录，再换用新的 Refresh Token。",
+                "原始错误: \(code) - \(message)"
+            ].joined(separator: "\n")
+        }
+        if MicrosoftAPIErrorClassifier.disposition(statusCode: statusCode, code: code, message: message) == .modeUnavailable {
+            return [
+                "HTTP \(statusCode): 当前读取方式没有所需的 Microsoft 邮件权限。",
+                "自动模式只会在这种权限不匹配时尝试另一种读取方式。",
                 "原始错误: \(code) - \(message)"
             ].joined(separator: "\n")
         }
@@ -656,16 +796,23 @@ private actor IMAPSessionPool {
 
     func listMessages(config: IMAPConfig, top: Int, pages: Int) throws -> IMAPLoadResult {
         let key = sessionIdentity(for: config)
-        let canRetry = connection != nil && identity == key
         do {
             return try performList(config: config, top: top, pages: pages, key: key)
         } catch {
             reset()
-            guard canRetry else {
+            guard shouldRetry(error) else {
                 throw error
             }
             return try performList(config: config, top: top, pages: pages, key: key)
         }
+    }
+
+    private func shouldRetry(_ error: Error) -> Bool {
+        if let mailError = error as? MailReaderError,
+           case .authentication = mailError {
+            return false
+        }
+        return true
     }
 
     private func performList(config: IMAPConfig, top: Int, pages: Int, key: String) throws -> IMAPLoadResult {
@@ -770,12 +917,12 @@ private final class IMAPConnection {
             let encoded = Data(payload.utf8).base64EncodedString()
             let response = try sendCommand("AUTHENTICATE XOAUTH2 \(encoded)", abortOnContinuation: true)
             guard responseSucceeded(response) else {
-                throw MailReaderError.api("IMAP OAuth2 登录失败。请确认 Refresh Token 已授权 IMAP.AccessAsUser.All，并在 Outlook 设置中启用 IMAP。")
+                throw MailReaderError.authentication("IMAP OAuth2 登录失败。请确认 Refresh Token 已授权 IMAP.AccessAsUser.All，并在 Outlook 设置中启用 IMAP。")
             }
         case .password(let password):
             let response = try sendCommand("LOGIN \(quote(config.emailAddress)) \(quote(password))")
             guard responseSucceeded(response) else {
-                throw MailReaderError.api("服务器已连接，但拒绝账号密码登录。Microsoft 邮箱请改选 OAuth2；其他邮箱请确认密码或应用专用密码正确。")
+                throw MailReaderError.authentication("服务器已连接，但拒绝账号密码登录。Microsoft 邮箱请改选 OAuth2；其他邮箱请确认密码或应用专用密码正确。")
             }
         }
     }
@@ -1469,6 +1616,7 @@ final class MailViewModel: ObservableObject {
     @Published var accounts: [MailAccountProfile] = []
     @Published var selectedAccountID = ""
     @Published var accountName = ""
+    @Published var readPreference: MailReadPreference = .automatic
     @Published var readMode: MailReadMode = .graph
     @Published var clientID = ""
     @Published var tenant = "common"
@@ -1499,7 +1647,10 @@ final class MailViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     let store: ConfigStore
+    private var graphAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
+    private var isAutomaticRefreshActive = false
+    private var isAutomaticRefreshBlocked = false
 
     init() {
         do {
@@ -1516,7 +1667,25 @@ final class MailViewModel: ObservableObject {
     }
 
     var readModeLabel: String {
-        readMode.label
+        switch readPreference {
+        case .automatic:
+            return "自动 · \(readMode.label)"
+        case .graph:
+            return MailReadMode.graph.label
+        case .imap:
+            return MailReadMode.imap.label
+        }
+    }
+
+    var readModeSystemImage: String {
+        switch readPreference {
+        case .automatic:
+            return "wand.and.stars"
+        case .graph:
+            return "network"
+        case .imap:
+            return "tray.and.arrow.down"
+        }
     }
 
     var unreadCount: Int {
@@ -1556,8 +1725,27 @@ final class MailViewModel: ObservableObject {
         messages = []
         selectedMessageID = nil
         locallyViewedMessageIDs = []
+        graphAccessTokenCache = nil
         imapAccessTokenCache = nil
+        isAutomaticRefreshBlocked = false
         statusText = "已切换账号: \(account.displayName)"
+        if isAutomaticRefreshActive {
+            refreshMessagesIfConfigured()
+        }
+    }
+
+    func setReadPreference(_ preference: MailReadPreference) {
+        guard readPreference != preference else {
+            return
+        }
+        readPreference = preference
+        graphAccessTokenCache = nil
+        imapAccessTokenCache = nil
+        isAutomaticRefreshBlocked = false
+        errorMessage = nil
+        statusText = readPreference == .automatic
+            ? "读取方式：自动（优先复用上次成功方式）"
+            : "读取方式：\(readPreference.label)"
     }
 
     func addAccount() {
@@ -1568,7 +1756,9 @@ final class MailViewModel: ObservableObject {
         messages = []
         selectedMessageID = nil
         locallyViewedMessageIDs = []
+        graphAccessTokenCache = nil
         imapAccessTokenCache = nil
+        isAutomaticRefreshBlocked = false
         do {
             try persistAccountState()
             statusText = "已新增账号，填写后点击“保存并验证”"
@@ -1590,7 +1780,9 @@ final class MailViewModel: ObservableObject {
         messages = []
         selectedMessageID = nil
         locallyViewedMessageIDs = []
+        graphAccessTokenCache = nil
         imapAccessTokenCache = nil
+        isAutomaticRefreshBlocked = false
         do {
             try persistAccountState()
             if accountLooksUsable(nextAccount) {
@@ -1604,72 +1796,244 @@ final class MailViewModel: ObservableObject {
 
     func saveConfig() {
         run {
-            if self.readMode == .graph {
-                let config = try self.currentGraphConfig()
-                let token = try await GraphClient.exchangeRefreshToken(config)
-                let savedRefreshToken: String
-                if let rotated = token.refreshToken, !rotated.isEmpty {
-                    savedRefreshToken = rotated
-                } else {
-                    savedRefreshToken = config.refreshToken
-                }
-                try self.persistCurrentAccount(graphConfig: config, refreshToken: savedRefreshToken)
-                self.hasRefreshToken = true
-            } else {
-                self.imapAccessTokenCache = nil
-                let prepared = try await self.prepareIMAPConfig()
-                let config = prepared.config
-                try await IMAPClient.validateLogin(config)
-                try self.persistCurrentAccount(imapConfig: config, refreshToken: prepared.refreshToken)
+            switch self.readPreference {
+            case .automatic:
+                try await self.validateAutomaticConfiguration()
+            case .graph:
+                try await self.validateGraphConfiguration(preference: .graph)
+            case .imap:
+                try await self.validateIMAPConfiguration(preference: .imap)
             }
-            self.statusText = "配置保存并验证成功: \(self.accountName)"
+            self.statusText = "配置保存并验证成功：\(self.readModeLabel)"
         }
     }
 
     func loadMessages() {
         let startedAt = Date()
         run {
-            let loaded: [MailMessage]
-            var timingDetail = ""
-            if self.readMode == .graph {
-                self.statusText = "正在更新 Microsoft 登录凭据..."
-                let config = try self.currentGraphConfig()
-                let token = try await GraphClient.exchangeRefreshToken(config)
-                if let rotated = token.refreshToken, !rotated.isEmpty {
-                    try self.persistCurrentAccount(graphConfig: config, refreshToken: rotated)
-                    self.hasRefreshToken = true
-                }
-                self.statusText = "正在读取 Graph 邮件..."
-                loaded = try await GraphClient.listMessages(
-                    accessToken: token.accessToken,
-                    folder: self.normalizedGraphFolder(),
-                    top: self.top,
-                    pages: self.pages,
-                    includeBody: self.includeBody,
-                    unreadOnly: self.unreadOnly,
-                    allowRemoteImages: self.allowRemoteImages
-                )
-            } else {
-                self.statusText = "正在连接 IMAP 服务器..."
-                let prepared = try await self.prepareIMAPConfig()
-                let config = prepared.config
-                if self.imapAuthenticationMode == .oauth2,
-                   prepared.refreshToken != self.refreshTokenInput {
-                    try self.persistCurrentAccount(imapConfig: config, refreshToken: prepared.refreshToken)
-                }
-                self.statusText = self.includeBody ? "正在批量读取邮件和正文..." : "正在批量读取邮件列表..."
-                let result = try await IMAPClient.listMessages(config: config, top: self.top, pages: self.pages)
-                loaded = result.messages
-                timingDetail = result.reusedSession ? "，已复用登录" : "，首次连接"
+            let outcome: (messages: [MailMessage], timingDetail: String)
+            switch self.readPreference {
+            case .automatic:
+                outcome = try await self.loadMessagesAutomatically()
+            case .graph:
+                outcome = try await self.loadGraphMessages(preference: .graph)
+            case .imap:
+                outcome = try await self.loadIMAPMessages(preference: .imap)
             }
-            self.messages = loaded
-            self.locallyViewedMessageIDs = []
-            self.selectMessage(id: loaded.first?.id)
+            self.replaceMessages(with: outcome.messages)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-            self.statusText = loaded.isEmpty
-                ? "没有读取到邮件（\(elapsed) 秒\(timingDetail)）"
-                : "已通过 \(self.readModeLabel) 读取 \(loaded.count) 封邮件（\(elapsed) 秒\(timingDetail)）"
+            self.statusText = outcome.messages.isEmpty
+                ? "没有读取到邮件（\(elapsed) 秒\(outcome.timingDetail)）"
+                : "已通过 \(self.readModeLabel) 读取 \(outcome.messages.count) 封邮件（\(elapsed) 秒\(outcome.timingDetail)）"
         }
+    }
+
+    private func validateAutomaticConfiguration() async throws {
+        graphAccessTokenCache = nil
+        imapAccessTokenCache = nil
+
+        if imapAuthenticationMode == .password {
+            try await validateIMAPConfiguration(preference: .automatic)
+            return
+        }
+
+        do {
+            try await validateGraphConfiguration(preference: .automatic)
+        } catch {
+            guard shouldTryAnotherMode(after: error) else {
+                throw error
+            }
+            try requireEmailForAutomaticIMAPFallback()
+            statusText = "Graph 权限不可用，正在验证 IMAP..."
+            do {
+                try await validateIMAPConfiguration(preference: .automatic)
+            } catch let imapError {
+                if shouldTryAnotherMode(after: imapError) {
+                    throw automaticModesUnavailableError()
+                }
+                throw imapError
+            }
+        }
+    }
+
+    private func validateGraphConfiguration(preference: MailReadPreference) async throws {
+        graphAccessTokenCache = nil
+        statusText = "正在验证 Graph 权限..."
+        let prepared = try await prepareGraphAccess()
+        _ = try await GraphClient.listMessages(
+            accessToken: prepared.accessToken,
+            folder: normalizedGraphFolder(),
+            top: 1,
+            pages: 1,
+            includeBody: false,
+            unreadOnly: false,
+            allowRemoteImages: false
+        )
+        try persistCurrentAccount(
+            graphConfig: prepared.config,
+            refreshToken: prepared.config.refreshToken,
+            preference: preference
+        )
+        hasRefreshToken = true
+    }
+
+    private func validateIMAPConfiguration(preference: MailReadPreference) async throws {
+        imapAccessTokenCache = nil
+        statusText = "正在验证 IMAP 登录..."
+        let prepared = try await prepareIMAPConfig()
+        try await IMAPClient.validateLogin(prepared.config)
+        try persistCurrentAccount(
+            imapConfig: prepared.config,
+            refreshToken: prepared.refreshToken,
+            preference: preference
+        )
+    }
+
+    private func loadMessagesAutomatically() async throws -> (messages: [MailMessage], timingDetail: String) {
+        if imapAuthenticationMode == .password {
+            return try await loadIMAPMessages(preference: .automatic)
+        }
+
+        let initialMode = AutomaticReadPolicy.initialMode(
+            authenticationMode: imapAuthenticationMode,
+            lastSuccessfulMode: readMode,
+            hasIMAPEmail: emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).contains("@")
+        )
+        if initialMode == .imap {
+            do {
+                return try await loadIMAPMessages(preference: .automatic)
+            } catch {
+                guard shouldTryAnotherMode(after: error) else {
+                    throw error
+                }
+                statusText = "IMAP 权限不可用，正在尝试 Graph..."
+                do {
+                    return try await loadGraphMessages(preference: .automatic)
+                } catch let graphError {
+                    if shouldTryAnotherMode(after: graphError) {
+                        throw automaticModesUnavailableError()
+                    }
+                    throw graphError
+                }
+            }
+        }
+
+        do {
+            return try await loadGraphMessages(preference: .automatic)
+        } catch {
+            guard shouldTryAnotherMode(after: error) else {
+                throw error
+            }
+            try requireEmailForAutomaticIMAPFallback()
+            statusText = "Graph 权限不可用，正在尝试 IMAP..."
+            do {
+                return try await loadIMAPMessages(preference: .automatic)
+            } catch let imapError {
+                if shouldTryAnotherMode(after: imapError) {
+                    throw automaticModesUnavailableError()
+                }
+                throw imapError
+            }
+        }
+    }
+
+    private func loadGraphMessages(preference: MailReadPreference) async throws -> (messages: [MailMessage], timingDetail: String) {
+        statusText = "正在更新 Microsoft 登录凭据..."
+        let prepared = try await prepareGraphAccess()
+        statusText = "正在读取 Graph 邮件..."
+        let loaded = try await GraphClient.listMessages(
+            accessToken: prepared.accessToken,
+            folder: normalizedGraphFolder(),
+            top: top,
+            pages: pages,
+            includeBody: includeBody,
+            unreadOnly: unreadOnly,
+            allowRemoteImages: allowRemoteImages
+        )
+        let shouldPersist = prepared.config.refreshToken != refreshTokenInput
+            || selectedAccount?.readMode != .graph
+            || selectedAccount?.readPreference != preference
+        if shouldPersist {
+            try persistCurrentAccount(
+                graphConfig: prepared.config,
+                refreshToken: prepared.config.refreshToken,
+                preference: preference
+            )
+        }
+        hasRefreshToken = true
+        return (loaded, "")
+    }
+
+    private func loadIMAPMessages(preference: MailReadPreference) async throws -> (messages: [MailMessage], timingDetail: String) {
+        statusText = "正在连接 IMAP 服务器..."
+        let prepared = try await prepareIMAPConfig()
+        statusText = includeBody ? "正在批量读取邮件和正文..." : "正在批量读取邮件列表..."
+        let result = try await IMAPClient.listMessages(config: prepared.config, top: top, pages: pages)
+        let shouldPersist = (imapAuthenticationMode == .oauth2 && prepared.refreshToken != refreshTokenInput)
+            || selectedAccount?.readMode != .imap
+            || selectedAccount?.readPreference != preference
+        if shouldPersist {
+            try persistCurrentAccount(
+                imapConfig: prepared.config,
+                refreshToken: prepared.refreshToken,
+                preference: preference
+            )
+        }
+        return (result.messages, result.reusedSession ? "，已复用登录" : "，首次连接")
+    }
+
+    private func shouldTryAnotherMode(after error: Error) -> Bool {
+        guard let mailError = error as? MailReaderError else {
+            return false
+        }
+        return AutomaticReadPolicy.shouldFallback(after: mailError)
+    }
+
+    private func requireEmailForAutomaticIMAPFallback() throws {
+        let cleanEmail = emailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanEmail.contains("@"), cleanEmail.count <= 254 else {
+            throw MailReaderError.config("Graph 权限不可用。如需自动尝试 IMAP，请填写邮箱地址；也可以重新授权 Graph Mail.Read。")
+        }
+    }
+
+    private func automaticModesUnavailableError() -> MailReaderError {
+        .modeUnavailable(
+            "自动检测失败：当前授权无法使用 Graph Mail.Read 或 IMAP.AccessAsUser.All。请重新授权，或在高级设置中手动指定读取方式。"
+        )
+    }
+
+    func setAutomaticRefreshActive(_ isActive: Bool) {
+        let shouldRefreshNow = isActive && !isAutomaticRefreshActive
+        isAutomaticRefreshActive = isActive
+        if shouldRefreshNow && !isAutomaticRefreshBlocked {
+            refreshMessagesIfConfigured()
+        }
+    }
+
+    func refreshAutomaticallyIfNeeded() {
+        guard isAutomaticRefreshActive else {
+            return
+        }
+        refreshMessagesIfConfigured()
+    }
+
+    private func refreshMessagesIfConfigured() {
+        guard !isAutomaticRefreshBlocked,
+              let account = selectedAccount,
+              accountLooksUsable(account) else {
+            return
+        }
+        loadMessages()
+    }
+
+    private func replaceMessages(with loaded: [MailMessage]) {
+        let previousSelection = selectedMessageID
+        messages = loaded
+
+        let loadedIDs = Set(loaded.map(\.id))
+        locallyViewedMessageIDs.formIntersection(loadedIDs)
+        let nextSelection = previousSelection.flatMap { loadedIDs.contains($0) ? $0 : nil } ?? loaded.first?.id
+        selectMessage(id: nextSelection)
     }
 
     func selectMessage(id: MailMessage.ID?) {
@@ -1706,13 +2070,22 @@ final class MailViewModel: ObservableObject {
     }
 
     private func run(_ operation: @escaping () async throws -> Void) {
+        guard !isBusy else {
+            return
+        }
         isBusy = true
         errorMessage = nil
         Task {
             do {
                 try await operation()
+                self.isAutomaticRefreshBlocked = false
             } catch {
                 self.errorMessage = error.localizedDescription
+                if let mailError = error as? MailReaderError,
+                   mailError.pausesAutomaticRefresh {
+                    self.isAutomaticRefreshBlocked = true
+                    self.statusText = "自动更新已暂停：请检查账号配置或登录授权"
+                }
             }
             self.isBusy = false
         }
@@ -1743,6 +2116,45 @@ final class MailViewModel: ObservableObject {
             clientSecret: cleanSecret.isEmpty ? nil : cleanSecret,
             cacheFile: store.cacheFile
         )
+    }
+
+    private func prepareGraphAccess() async throws -> (config: MailConfig, accessToken: String) {
+        let config = try currentGraphConfig()
+        let cacheKey = graphTokenCacheKey(config: config)
+        if let cached = graphAccessTokenCache,
+           cached.key == cacheKey,
+           cached.expiresAt > Date() {
+            return (config, cached.token)
+        }
+
+        let token = try await GraphClient.exchangeRefreshToken(config)
+        let effectiveRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? config.refreshToken
+        let effectiveConfig = MailConfig(
+            clientID: config.clientID,
+            refreshToken: effectiveRefreshToken,
+            tenant: config.tenant,
+            scope: config.scope,
+            clientSecret: config.clientSecret,
+            cacheFile: config.cacheFile
+        )
+        let lifetime = max(300, min(token.expiresIn ?? 3_600, 3_600))
+        graphAccessTokenCache = (
+            key: graphTokenCacheKey(config: effectiveConfig),
+            token: token.accessToken,
+            expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
+        )
+        return (effectiveConfig, token.accessToken)
+    }
+
+    private func graphTokenCacheKey(config: MailConfig) -> String {
+        [
+            selectedAccountID,
+            config.clientID,
+            config.tenant,
+            config.scope,
+            String(config.refreshToken.hashValue),
+            String((config.clientSecret ?? "").hashValue)
+        ].joined(separator: "|")
     }
 
     private func prepareIMAPConfig() async throws -> (config: IMAPConfig, refreshToken: String) {
@@ -1846,7 +2258,8 @@ final class MailViewModel: ObservableObject {
         MailAccountProfile(
             id: UUID().uuidString,
             name: name,
-            readMode: readMode,
+            readPreference: .automatic,
+            readMode: .graph,
             clientID: "",
             tenant: "common",
             scope: defaultScope,
@@ -1862,11 +2275,12 @@ final class MailViewModel: ObservableObject {
 
     private func applyAccount(_ account: MailAccountProfile) {
         accountName = account.name
+        readPreference = account.readPreference
         readMode = account.readMode
         clientID = account.clientID
         tenant = account.tenant.isEmpty ? "common" : account.tenant
         scope = account.scope.isEmpty ? defaultScope : account.scope
-        clientSecret = account.clientSecret
+        clientSecret = runtimeCredential(account.clientSecret)
         refreshTokenInput = account.refreshToken
         hasRefreshToken = !account.refreshToken.isEmpty
         emailAddress = account.emailAddress
@@ -1878,17 +2292,22 @@ final class MailViewModel: ObservableObject {
         showIMAPPassword = false
     }
 
-    private func persistCurrentAccount(graphConfig: MailConfig, refreshToken: String) throws {
+    private func persistCurrentAccount(
+        graphConfig: MailConfig,
+        refreshToken: String,
+        preference: MailReadPreference
+    ) throws {
         let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
         let account = MailAccountProfile(
             id: accountID,
             name: cleanName.isEmpty ? "账号 \(accounts.count + 1)" : cleanName,
+            readPreference: preference,
             readMode: .graph,
             clientID: graphConfig.clientID,
             tenant: graphConfig.tenant,
             scope: graphConfig.scope,
-            clientSecret: graphConfig.clientSecret ?? "",
+            clientSecret: runtimeCredential(graphConfig.clientSecret ?? ""),
             refreshToken: refreshToken,
             emailAddress: emailAddress.trimmingCharacters(in: .whitespacesAndNewlines),
             imapAuthenticationMode: imapAuthenticationMode,
@@ -1901,12 +2320,17 @@ final class MailViewModel: ObservableObject {
         try syncLegacyConfig(account)
     }
 
-    private func persistCurrentAccount(imapConfig: IMAPConfig, refreshToken: String) throws {
+    private func persistCurrentAccount(
+        imapConfig: IMAPConfig,
+        refreshToken: String,
+        preference: MailReadPreference
+    ) throws {
         let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
         let account = MailAccountProfile(
             id: accountID,
             name: cleanName.isEmpty ? "账号 \(accounts.count + 1)" : cleanName,
+            readPreference: preference,
             readMode: .imap,
             clientID: clientID.trimmingCharacters(in: .whitespacesAndNewlines),
             tenant: tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "common" : tenant.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1944,7 +2368,7 @@ final class MailViewModel: ObservableObject {
             clientID: account.clientID,
             tenant: account.tenant,
             scope: account.scope,
-            clientSecret: account.clientSecret.isEmpty ? nil : account.clientSecret,
+            clientSecret: optionalRuntimeCredential(account.clientSecret),
             refreshToken: account.refreshToken
         )
         if !account.refreshToken.isEmpty {
@@ -1953,13 +2377,20 @@ final class MailViewModel: ObservableObject {
     }
 
     private func accountLooksUsable(_ account: MailAccountProfile) -> Bool {
-        if account.readMode == .imap {
+        switch account.readPreference {
+        case .graph:
+            return UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
+        case .imap:
             if account.imapAuthenticationMode == .oauth2 {
                 return account.emailAddress.contains("@") && UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
             }
             return account.emailAddress.contains("@") && !account.imapPassword.isEmpty
+        case .automatic:
+            if account.imapAuthenticationMode == .password {
+                return account.emailAddress.contains("@") && !account.imapPassword.isEmpty
+            }
+            return UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
         }
-        return UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
     }
 
     private func normalizedGraphFolder() -> String {
@@ -2001,13 +2432,14 @@ final class MailViewModel: ObservableObject {
 
 struct ContentView: View {
     @EnvironmentObject private var model: MailViewModel
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         HSplitView {
             SidebarView()
-                .frame(minWidth: 330, idealWidth: 360, maxWidth: 420)
+                .frame(minWidth: 320, idealWidth: 340, maxWidth: 390)
 
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 DashboardHeaderView()
                 if let error = model.errorMessage, !error.isEmpty {
                     ErrorBanner(message: error)
@@ -2019,16 +2451,30 @@ struct ContentView: View {
                     MessageDetailView()
                         .frame(minWidth: 420)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 1)
                 )
+                .shadow(color: .black.opacity(0.04), radius: 10, y: 3)
             }
-            .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .padding(12)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 1080, minHeight: 700)
+        .frame(minWidth: 1080, maxWidth: .infinity, minHeight: 700, maxHeight: .infinity)
+        .onAppear {
+            model.setAutomaticRefreshActive(scenePhase == .active)
+        }
+        .onReceive(automaticRefreshTimer) { _ in
+            model.refreshAutomaticallyIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            model.setAutomaticRefreshActive(newPhase == .active)
+        }
+        .onDisappear {
+            model.setAutomaticRefreshActive(false)
+        }
     }
 }
 
@@ -2039,23 +2485,23 @@ struct SidebarView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 11) {
                     MicrosoftMark()
-                        .frame(width: 32, height: 32)
-                    VStack(alignment: .leading, spacing: 2) {
+                        .frame(width: 30, height: 30)
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("Microsoft Mail Reader")
-                            .font(.title2.weight(.semibold))
-                        Text("本机只读收件箱")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(.title3.weight(.semibold))
+                        Label("本机只读", systemImage: "lock.shield.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
                     }
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 2)
 
-                GroupBox {
+                SidebarSection(title: "账号与连接", systemImage: "person.crop.circle") {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("账号")
-                            .font(.headline)
                         Picker("当前账号", selection: $model.selectedAccountID) {
                             ForEach(model.accounts) { account in
                                 Text(account.displayName).tag(account.id)
@@ -2070,55 +2516,63 @@ struct SidebarView: View {
                             } label: {
                                 Label("新增", systemImage: "plus")
                             }
+                            .buttonStyle(.bordered)
                             Button(role: .destructive) {
                                 model.removeSelectedAccount()
                             } label: {
-                                Label("删除", systemImage: "trash")
+                                Image(systemName: "trash")
                             }
+                            .buttonStyle(.bordered)
                             .disabled(model.accounts.count <= 1)
+                            .help("删除当前账号")
+                            Spacer(minLength: 0)
                         }
                         TextField("账号名称", text: $model.accountName)
                             .textFieldStyle(.roundedBorder)
-                        Picker("读取模式", selection: $model.readMode) {
-                            ForEach(MailReadMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        if model.readMode == .graph {
+                        switch model.readPreference {
+                        case .automatic:
+                            AutomaticCredentialFields()
+                        case .graph:
                             GraphCredentialFields()
-                        } else {
+                        case .imap:
                             IMAPCredentialFields()
                         }
 
                         DisclosureGroup("高级设置", isExpanded: $showAdvancedConfig) {
                             VStack(alignment: .leading, spacing: 10) {
-                                if model.readMode == .graph {
+                                Picker(
+                                    "读取方式",
+                                    selection: Binding(
+                                        get: { model.readPreference },
+                                        set: { model.setReadPreference($0) }
+                                    )
+                                ) {
+                                    ForEach(MailReadPreference.allCases) { preference in
+                                        Text(preference.label).tag(preference)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .help("自动模式复用上次成功方式，只在权限不匹配时尝试另一种方式")
+
+                                if model.readPreference == .graph || model.imapAuthenticationMode == .oauth2 {
                                     TextField("Tenant", text: $model.tenant)
                                         .textFieldStyle(.roundedBorder)
+                                }
+                                if model.readPreference == .graph
+                                    || (model.readPreference == .automatic && model.imapAuthenticationMode == .oauth2) {
                                     TextField("Scope", text: $model.scope)
                                         .textFieldStyle(.roundedBorder)
+                                }
+                                if model.readPreference == .graph || model.imapAuthenticationMode == .oauth2 {
                                     SecureField("Client Secret（可选）", text: $model.clientSecret)
                                         .textFieldStyle(.roundedBorder)
-                                    Text("通常保持默认即可。个人账号失败时可把 Tenant 改为 consumers。")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    if model.imapAuthenticationMode == .oauth2 {
-                                        TextField("Tenant", text: $model.tenant)
-                                            .textFieldStyle(.roundedBorder)
-                                        SecureField("Client Secret（可选）", text: $model.clientSecret)
-                                            .textFieldStyle(.roundedBorder)
-                                    }
+                                }
+                                if model.readPreference != .graph {
                                     TextField("IMAP Server", text: $model.imapServer)
                                         .textFieldStyle(.roundedBorder)
                                     Stepper(value: $model.imapPort, in: 1...65535) {
                                         Text("端口: \(model.imapPort)")
                                     }
-                                    Text("IMAP 连接只使用 SSL/TLS。Outlook.com 还需要在网页设置中启用 IMAP。")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
                                 }
                                 Button {
                                     model.openConfigFolder()
@@ -2129,27 +2583,29 @@ struct SidebarView: View {
                             .padding(.top, 8)
                         }
 
-                        Button("保存并验证") { model.saveConfig() }
+                        Button {
+                            model.saveConfig()
+                        } label: {
+                            Label("保存并验证", systemImage: "checkmark.shield")
+                                .frame(maxWidth: .infinity)
+                        }
+                            .buttonStyle(.borderedProminent)
                             .keyboardShortcut("s", modifiers: [.command])
                     }
-                    .padding(.vertical, 4)
                 }
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("读取")
-                            .font(.headline)
+                SidebarSection(title: "读取选项", systemImage: "slider.horizontal.3") {
+                    VStack(alignment: .leading, spacing: 10) {
                         Toggle("只看未读", isOn: $model.unreadOnly)
                         Toggle("读取完整正文", isOn: $model.includeBody)
-                        Text("关闭时只读取邮件列表；打开后才读取详情页正文和 HTML 排版。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("打开邮件会在本机显示为已查看，不写回服务器已读状态。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         DisclosureGroup("更多读取选项", isExpanded: $showReadOptions) {
                             VStack(alignment: .leading, spacing: 10) {
-                                TextField(model.readMode == .imap ? "文件夹，例如 INBOX 或 Junk" : "文件夹，例如 inbox", text: $model.folder)
+                                TextField(
+                                    model.readPreference == .imap || (model.readPreference == .automatic && model.readMode == .imap)
+                                        ? "文件夹，例如 INBOX 或 Junk"
+                                        : "文件夹，例如 inbox",
+                                    text: $model.folder
+                                )
                                     .textFieldStyle(.roundedBorder)
                                 Stepper(value: $model.top, in: 1...50) {
                                     Text("每页数量: \(model.top)")
@@ -2168,22 +2624,111 @@ struct SidebarView: View {
                             model.loadMessages()
                         } label: {
                             Label(model.isBusy ? "正在读取..." : "读取邮件列表", systemImage: model.isBusy ? "hourglass" : "tray.and.arrow.down")
+                                .frame(maxWidth: .infinity)
                         }
                             .buttonStyle(.borderedProminent)
-                            .keyboardShortcut("r", modifiers: [.command])
                             .disabled(model.isBusy)
                     }
-                    .padding(.vertical, 4)
                 }
 
-                Text(model.statusText)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: model.isBusy ? "arrow.triangle.2.circlepath" : "checkmark.circle")
+                        .foregroundStyle(model.isBusy ? Color.accentColor : Color.secondary)
+                    Text(model.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(3)
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
+                )
             }
-            .padding(18)
+            .padding(16)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(
+            LinearGradient(
+                colors: [Color.accentColor.opacity(0.055), Color(nsColor: .windowBackgroundColor)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+    }
+}
+
+struct SidebarSection<Content: View>: View {
+    let title: String
+    let systemImage: String
+    let content: Content
+
+    init(title: String, systemImage: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.systemImage = systemImage
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 24, height: 24)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text(title)
+                    .font(.callout.weight(.semibold))
+            }
+            content
+        }
+        .padding(14)
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
+        )
+    }
+}
+
+struct AutomaticCredentialFields: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("认证方式", selection: $model.imapAuthenticationMode) {
+                ForEach(IMAPAuthenticationMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            TextField(
+                model.imapAuthenticationMode == .oauth2 ? "邮箱地址（可选）" : "邮箱地址",
+                text: $model.emailAddress
+            )
+            .textFieldStyle(.roundedBorder)
+            if model.imapAuthenticationMode == .oauth2 {
+                TextField("Client ID", text: $model.clientID)
+                    .textFieldStyle(.roundedBorder)
+                SecretField(
+                    placeholder: "Refresh Token",
+                    text: $model.refreshTokenInput,
+                    isRevealed: $model.showRefreshToken,
+                    revealHelp: "显示 Refresh Token",
+                    hideHelp: "隐藏 Refresh Token"
+                )
+            } else {
+                SecretField(
+                    placeholder: "邮箱密码 / 应用专用密码",
+                    text: $model.imapPassword,
+                    isRevealed: $model.showIMAPPassword,
+                    revealHelp: "显示 IMAP 密码",
+                    hideHelp: "隐藏 IMAP 密码"
+                )
+            }
+        }
     }
 }
 
@@ -2201,9 +2746,6 @@ struct GraphCredentialFields: View {
                 revealHelp: "显示 Refresh Token",
                 hideHelp: "隐藏 Refresh Token"
             )
-            Text("Graph 使用 Client ID + Refresh Token + Mail.Read。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 }
@@ -2231,9 +2773,6 @@ struct IMAPCredentialFields: View {
                     revealHelp: "显示 Refresh Token",
                     hideHelp: "隐藏 Refresh Token"
                 )
-                Text("Microsoft 邮箱推荐。Refresh Token 必须包含 IMAP.AccessAsUser.All 授权。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             } else {
                 SecretField(
                     placeholder: "邮箱密码 / 应用专用密码",
@@ -2242,9 +2781,6 @@ struct IMAPCredentialFields: View {
                     revealHelp: "显示 IMAP 密码",
                     hideHelp: "隐藏 IMAP 密码"
                 )
-                Text("仅适用于仍允许密码登录的邮箱服务。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -2306,72 +2842,71 @@ struct DashboardHeaderView: View {
     @EnvironmentObject private var model: MailViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("邮件控制台")
-                        .font(.title3.weight(.semibold))
-                    Text(model.selectedAccountDisplay)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                if model.isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Button {
-                    model.loadMessages()
-                } label: {
-                    Label(model.isBusy ? "正在读取..." : "读取邮件列表", systemImage: model.isBusy ? "hourglass" : "tray.and.arrow.down")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isBusy)
+        HStack(spacing: 10) {
+            Image(systemName: "envelope.open.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 34, height: 34)
+                .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("收件箱")
+                    .font(.headline)
+                Text(model.selectedAccountDisplay)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            HStack(spacing: 10) {
-                StatTile(title: "模式", value: model.readModeLabel, systemImage: model.readMode == .graph ? "network" : "tray.and.arrow.down")
-                StatTile(title: "邮件", value: "\(model.messages.count)", systemImage: "envelope")
-                StatTile(title: "未查看", value: "\(model.unreadCount)", systemImage: "envelope.badge")
+            Spacer(minLength: 8)
+            SummaryMetric(title: "模式", value: model.readModeLabel, systemImage: model.readModeSystemImage)
+            SummaryMetric(title: "邮件", value: "\(model.messages.count)", systemImage: "envelope")
+            SummaryMetric(title: "未查看", value: "\(model.unreadCount)", systemImage: "envelope.badge")
+            if model.isBusy {
+                ProgressView()
+                    .controlSize(.small)
             }
+            Button {
+                model.loadMessages()
+            } label: {
+                Label(model.isBusy ? "刷新中..." : "刷新", systemImage: model.isBusy ? "hourglass" : "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.isBusy)
+            .help("立即刷新当前账号的邮件")
         }
-        .padding(14)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(12)
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.96), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
         )
+        .shadow(color: .black.opacity(0.035), radius: 8, y: 2)
     }
 }
 
-struct StatTile: View {
+struct SummaryMetric: View {
     let title: String
     let value: String
     let systemImage: String
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Color.accentColor)
-                .frame(width: 26, height: 26)
-                .background(Color.accentColor.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            VStack(alignment: .leading, spacing: 1) {
+                .frame(width: 22, height: 22)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 0) {
                 Text(title)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                 Text(value)
-                    .font(.callout.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
-            Spacer(minLength: 0)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(Color.accentColor.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 
@@ -2390,8 +2925,35 @@ struct ErrorBanner: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(Color.red.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.red.opacity(0.22), lineWidth: 1)
+        )
+    }
+}
+
+struct MailEmptyState: View {
+    let title: String
+    let message: String
+    let systemImage: String
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 58, height: 58)
+                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            Text(title)
+                .font(.title3.weight(.semibold))
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 300)
+        }
+        .padding(28)
     }
 }
 
@@ -2400,12 +2962,16 @@ struct MessageListView: View {
 
     var body: some View {
         ZStack {
-            Color(nsColor: .windowBackgroundColor)
+            Color(nsColor: .textBackgroundColor)
             if model.messages.isEmpty {
-                ContentUnavailableView("没有邮件", systemImage: "tray", description: Text("点击右上角“读取邮件列表”后会显示结果。"))
+                MailEmptyState(
+                    title: "还没有邮件",
+                    message: "配置账号后点击左侧“读取邮件列表”，或使用右上角“刷新”。",
+                    systemImage: "tray"
+                )
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(spacing: 3) {
                         ForEach(model.messages) { message in
                             MessageRow(
                                 message: message,
@@ -2417,10 +2983,11 @@ struct MessageListView: View {
                             }
                         }
                     }
-                    .padding(10)
+                    .padding(8)
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -2428,44 +2995,67 @@ struct MessageRow: View {
     let message: MailMessage
     let isSelected: Bool
     let isUnread: Bool
+    @State private var isHovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(isUnread ? Color.accentColor : Color.secondary.opacity(0.28))
-                    .frame(width: 8, height: 8)
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(isUnread ? Color.accentColor : Color.secondary.opacity(0.25))
+                .frame(width: 7, height: 7)
+                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 6) {
                 Text(message.subject)
-                    .font(isUnread ? .body.weight(.semibold) : .body)
+                    .font(isUnread ? .callout.weight(.semibold) : .callout)
                     .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: 7) {
-                Text(message.receivedUTC8Text)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text(message.senderText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            if !message.previewText.isEmpty {
-                Text(message.previewText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                HStack(spacing: 8) {
+                    Text(message.senderText)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(message.receivedUTC8Text)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if !message.previewText.isEmpty {
+                    Text(message.previewText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isSelected ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 1)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(
+                    isSelected
+                        ? Color.accentColor.opacity(0.12)
+                        : isHovering
+                            ? Color(nsColor: .controlBackgroundColor).opacity(0.70)
+                            : Color.clear
+                )
         )
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(alignment: .leading) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(Color.accentColor)
+                    .frame(width: 3)
+                    .padding(.vertical, 8)
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(isSelected ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovering)
+        .animation(.easeOut(duration: 0.12), value: isSelected)
     }
 }
 
@@ -2480,18 +3070,28 @@ struct MessageDetailView: View {
                     Divider()
                     detailBody(for: message)
                 }
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(Color(nsColor: .textBackgroundColor))
             } else {
-                ContentUnavailableView("选择一封邮件", systemImage: "envelope.open", description: Text("读取邮件列表后，在左侧选择一封查看详情。"))
+                MailEmptyState(
+                    title: "选择一封邮件",
+                    message: "读取或刷新邮件后，在左侧选择一封查看详情。",
+                    systemImage: "envelope.open"
+                )
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func detailHeader(for message: MailMessage) -> some View {
         HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "envelope.open")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 30, height: 30)
+                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             VStack(alignment: .leading, spacing: 8) {
                 Text(message.subject)
-                    .font(.title2.weight(.semibold))
+                    .font(.title3.weight(.semibold))
                     .textSelection(.enabled)
                 HStack(spacing: 8) {
                     Chip(text: model.readStatusText(for: message), color: model.isUnread(message) ? .blue : .secondary)
@@ -2499,8 +3099,8 @@ struct MessageDetailView: View {
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Text(message.senderText)
-                    .font(.callout)
+                Label(message.senderText, systemImage: "person.crop.circle")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
@@ -2511,9 +3111,12 @@ struct MessageDetailView: View {
                 } label: {
                     Label("Outlook", systemImage: "arrow.up.forward.app")
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
         .padding(18)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.94))
     }
 
     @ViewBuilder
@@ -2530,20 +3133,25 @@ struct MessageDetailView: View {
     private func plainTextBody(for message: MailMessage) -> some View {
         let displayedBody = message.body.isEmpty ? MailMIME.compactText(message.bodyPreview, limit: 600) : message.body
         return ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("内容")
-                    .font(.headline)
+            VStack(alignment: .leading, spacing: 12) {
+                Label("邮件内容", systemImage: "doc.text")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.secondary)
                 Text(displayedBody.isEmpty ? "没有正文内容。勾选“读取完整正文”后重新读取可查看详情正文。" : displayedBody)
                     .font(.body)
                     .lineSpacing(4)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(18)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
+                    )
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(18)
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(22)
         }
     }
 }
@@ -2584,12 +3192,28 @@ struct SafeHTMLMailView: NSViewRepresentable {
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <style>
+            :root { color-scheme: light dark; }
             html, body { margin: 0; padding: 0; background: #ffffff; color: #202124; }
-            body { padding: 20px; overflow-wrap: anywhere; }
+            body {
+              padding: 24px;
+              overflow-wrap: anywhere;
+              font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+              line-height: 1.55;
+            }
             img { max-width: 100% !important; height: auto !important; }
             img:not([src]), img[src=""] { display: none !important; }
             table { max-width: 100% !important; }
             a { color: #0969da; }
+            blockquote {
+              margin: 16px 0;
+              padding: 10px 14px;
+              border-left: 3px solid #8c8c8c;
+              background: rgba(127, 127, 127, 0.08);
+            }
+            @media (prefers-color-scheme: dark) {
+              html, body { background: #1c1c1e; color: #f2f2f7; }
+              a { color: #6cb6ff; }
+            }
           </style>
         </head>
         <body>\(html)</body>
@@ -2627,12 +3251,16 @@ struct Chip: View {
 
     var body: some View {
         Text(text)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
             .foregroundStyle(color)
             .background(color.opacity(0.12))
             .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(color.opacity(0.18), lineWidth: 1)
+            )
     }
 }
 
@@ -2655,6 +3283,7 @@ private func showAboutPanel() {
     ])
 }
 
+#if !MAIL_READER_LOGIC_TESTS
 @main
 struct NativeMailReaderApp: App {
     @StateObject private var model = MailViewModel()
@@ -2671,10 +3300,11 @@ struct NativeMailReaderApp: App {
                 }
             }
             CommandGroup(after: .newItem) {
-                Button("读取邮件列表") { model.loadMessages() }
+                Button("刷新邮件") { model.loadMessages() }
                     .keyboardShortcut("r", modifiers: [.command])
                 Button("打开配置文件") { model.openConfigFolder() }
             }
         }
     }
 }
+#endif
