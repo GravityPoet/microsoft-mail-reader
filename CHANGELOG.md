@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added built-in Microsoft device-code OAuth sign-in, conditionally started by Save and validate only when a refresh token is unavailable, with browser launch, copied login code, cancellation, timeout handling, and automatic local refresh-token storage.
+- Blocked Outlook/Microsoft 365 IMAP password authentication before network access and replaced the misleading password form with a compact contextual warning.
+- Clear a saved IMAP password after successful Microsoft Graph authorization and reuse an existing app Client ID when adding another account.
 - Added an explicit local account rename action with a native text-entry dialog.
 - Added safe automatic Graph/IMAP selection, last-success reuse, permission-only fallback, and Advanced Settings overrides.
 - Fixed first-load IMAP failures by retrying one transient cold-connection error without retrying rejected credentials.

@@ -71,7 +71,7 @@ enum IMAPAuthenticationMode: String, Codable, CaseIterable, Identifiable, Sendab
         case .oauth2:
             return "OAuth2"
         case .password:
-            return "密码"
+            return "账号密码"
         }
     }
 }
@@ -282,6 +282,37 @@ struct TokenResponse: Decodable, Sendable {
     }
 }
 
+struct DeviceAuthorizationResponse: Decodable, Sendable {
+    let deviceCode: String
+    let userCode: String
+    let verificationURI: String
+    let expiresIn: Int
+    let interval: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case deviceCode = "device_code"
+        case userCode = "user_code"
+        case verificationURI = "verification_uri"
+        case expiresIn = "expires_in"
+        case interval
+    }
+}
+
+struct MicrosoftSignInPrompt: Equatable, Sendable {
+    let userCode: String
+    let verificationURL: URL
+}
+
+private struct OAuthErrorResponse: Decodable, Sendable {
+    let error: String
+    let errorDescription: String?
+
+    enum CodingKeys: String, CodingKey {
+        case error
+        case errorDescription = "error_description"
+    }
+}
+
 struct GraphMessagesResponse: Decodable, Sendable {
     let value: [GraphMessage]
     let nextLink: String?
@@ -418,6 +449,80 @@ struct AutomaticReadPolicy {
 
     static func shouldFallback(after error: MailReaderError) -> Bool {
         error.allowsAutomaticFallback
+    }
+}
+
+enum DeviceAuthorizationPollingDisposition: Equatable, Sendable {
+    case pending
+    case slowDown
+    case declined
+    case expired
+    case invalidCode
+    case fatal
+}
+
+struct MicrosoftAuthenticationPolicy {
+    private static let passwordUnsupportedServers: Set<String> = [
+        "outlook.office365.com",
+        "imap-mail.outlook.com"
+    ]
+
+    static func passwordAuthenticationIsSupported(server: String) -> Bool {
+        let normalized = server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !passwordUnsupportedServers.contains(normalized)
+    }
+
+    static func deviceAuthorizationScope(graphScope: String) -> String {
+        var scopes = graphScope
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        if !scopes.contains(where: { $0.caseInsensitiveCompare("offline_access") == .orderedSame }) {
+            scopes.append("offline_access")
+        }
+        return scopes.joined(separator: " ")
+    }
+
+    static func trustedVerificationURL(_ rawValue: String) -> URL? {
+        guard let url = URL(string: rawValue),
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.lowercased(),
+              host == "microsoft.com" || host.hasSuffix(".microsoft.com") else {
+            return nil
+        }
+        return url
+    }
+
+    static func pollingDisposition(errorCode: String) -> DeviceAuthorizationPollingDisposition {
+        switch errorCode.lowercased() {
+        case "authorization_pending":
+            return .pending
+        case "slow_down":
+            return .slowDown
+        case "authorization_declined":
+            return .declined
+        case "expired_token":
+            return .expired
+        case "bad_verification_code":
+            return .invalidCode
+        default:
+            return .fatal
+        }
+    }
+
+    static func shouldStartWebSignIn(
+        authenticationMode: IMAPAuthenticationMode,
+        server: String,
+        refreshToken: String
+    ) -> Bool {
+        let hasRefreshToken = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).count >= 40
+        switch authenticationMode {
+        case .oauth2:
+            return !hasRefreshToken
+        case .password:
+            return !passwordAuthenticationIsSupported(server: server) && !hasRefreshToken
+        }
     }
 }
 
@@ -620,6 +725,106 @@ struct GraphClient {
         }
     }
 
+    static func requestDeviceAuthorization(
+        clientID: String,
+        tenant: String,
+        scope: String
+    ) async throws -> DeviceAuthorizationResponse {
+        guard var components = URLComponents(
+            string: "https://login.microsoftonline.com/\(tenant)/oauth2/v2.0/devicecode"
+        ) else {
+            throw MailReaderError.config("Tenant 生成的设备授权 URL 不合法")
+        }
+        components.queryItems = [URLQueryItem(name: "mkt", value: "zh-CN")]
+        guard let url = components.url else {
+            throw MailReaderError.config("无法生成 Microsoft 设备授权 URL")
+        }
+
+        let (data, response) = try await formResponse(
+            url: url,
+            values: ["client_id": clientID, "scope": scope]
+        )
+        guard (200..<300).contains(response.statusCode) else {
+            throw parseAPIError(data, statusCode: response.statusCode)
+        }
+
+        let authorization: DeviceAuthorizationResponse
+        do {
+            authorization = try JSONDecoder().decode(DeviceAuthorizationResponse.self, from: data)
+        } catch {
+            throw MailReaderError.api("Microsoft 设备授权响应结构不符合预期")
+        }
+        guard authorization.deviceCode.count >= 20,
+              (4...64).contains(authorization.userCode.count),
+              (60...3_600).contains(authorization.expiresIn),
+              MicrosoftAuthenticationPolicy.trustedVerificationURL(authorization.verificationURI) != nil else {
+            throw MailReaderError.api("Microsoft 设备授权响应包含无效字段")
+        }
+        return authorization
+    }
+
+    static func pollDeviceAuthorizationToken(
+        clientID: String,
+        tenant: String,
+        authorization: DeviceAuthorizationResponse
+    ) async throws -> TokenResponse {
+        guard let url = URL(string: "https://login.microsoftonline.com/\(tenant)/oauth2/v2.0/token") else {
+            throw MailReaderError.config("Tenant 生成的 token URL 不合法")
+        }
+
+        let deadline = Date().addingTimeInterval(TimeInterval(authorization.expiresIn))
+        var pollInterval = max(1, min(authorization.interval ?? 5, 30))
+        while Date() < deadline {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: UInt64(pollInterval) * 1_000_000_000)
+            try Task.checkCancellation()
+
+            let (data, response) = try await formResponse(
+                url: url,
+                values: [
+                    "client_id": clientID,
+                    "device_code": authorization.deviceCode,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+                ]
+            )
+            if (200..<300).contains(response.statusCode) {
+                let token: TokenResponse
+                do {
+                    token = try JSONDecoder().decode(TokenResponse.self, from: data)
+                } catch {
+                    throw MailReaderError.api("Microsoft 登录 token 响应结构不符合预期")
+                }
+                guard token.refreshToken?.isEmpty == false else {
+                    throw MailReaderError.authentication("Microsoft 登录未返回 Refresh Token，请确认授权包含 offline_access。")
+                }
+                return token
+            }
+
+            guard let oauthError = try? JSONDecoder().decode(OAuthErrorResponse.self, from: data) else {
+                throw parseAPIError(data, statusCode: response.statusCode)
+            }
+            switch MicrosoftAuthenticationPolicy.pollingDisposition(errorCode: oauthError.error) {
+            case .pending:
+                continue
+            case .slowDown:
+                pollInterval = min(pollInterval + 5, 30)
+            case .declined:
+                throw MailReaderError.authentication("你已拒绝 Microsoft 邮件读取授权。")
+            case .expired:
+                throw MailReaderError.authentication("Microsoft 登录验证码已过期，请重新登录。")
+            case .invalidCode:
+                throw MailReaderError.authentication("Microsoft 登录验证码无效，请重新登录。")
+            case .fatal:
+                throw typedAPIError(
+                    statusCode: response.statusCode,
+                    code: oauthError.error,
+                    message: oauthError.errorDescription ?? "Microsoft 登录失败"
+                )
+            }
+        }
+        throw MailReaderError.authentication("Microsoft 登录验证码已过期，请重新登录。")
+    }
+
     static func listMessages(
         accessToken: String,
         folder: String,
@@ -720,6 +925,24 @@ struct GraphClient {
             throw parseAPIError(data, statusCode: http.statusCode)
         }
         return data
+    }
+
+    private static func formResponse(
+        url: URL,
+        values: [String: String]
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = formEncoded(values).data(using: .utf8)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MailReaderError.api("Microsoft 登录响应不是 HTTP")
+        }
+        return (data, http)
     }
 
     private static func parseAPIError(_ data: Data, statusCode: Int) -> MailReaderError {
@@ -1661,10 +1884,13 @@ final class MailViewModel: ObservableObject {
     @Published var isBusy = false
     @Published var statusText = ""
     @Published var errorMessage: String?
+    @Published var microsoftSignInPrompt: MicrosoftSignInPrompt?
 
     let store: ConfigStore
     private var graphAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
+    private var microsoftSignInTask: Task<Void, Never>?
+    private var microsoftSignInID: UUID?
     private var isAutomaticRefreshActive = false
     private var isAutomaticRefreshBlocked = false
 
@@ -1716,8 +1942,18 @@ final class MailViewModel: ObservableObject {
         AccountNamePolicy.normalized(accountName) ?? selectedAccountDisplay
     }
 
+    var passwordAuthenticationBlocked: Bool {
+        !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: imapServer)
+    }
+
     private var selectedAccount: MailAccountProfile? {
         accounts.first(where: { $0.id == selectedAccountID })
+    }
+
+    private var reusableOAuthTemplate: MailAccountProfile? {
+        accounts.first { account in
+            account.id != selectedAccountID && UUID(uuidString: account.clientID) != nil
+        }
     }
 
     func loadStoredValues() {
@@ -1741,6 +1977,7 @@ final class MailViewModel: ObservableObject {
         guard let account = accounts.first(where: { $0.id == id }) else {
             return
         }
+        cancelMicrosoftSignIn()
         applyAccount(account)
         messages = []
         selectedMessageID = nil
@@ -1769,7 +2006,12 @@ final class MailViewModel: ObservableObject {
     }
 
     func addAccount() {
-        let account = blankAccount(name: "账号 \(accounts.count + 1)")
+        cancelMicrosoftSignIn()
+        let selectedTemplate = selectedAccount.flatMap { UUID(uuidString: $0.clientID) == nil ? nil : $0 }
+        let account = blankAccount(
+            name: "账号 \(accounts.count + 1)",
+            oauthTemplate: selectedTemplate ?? reusableOAuthTemplate
+        )
         accounts.append(account)
         selectedAccountID = account.id
         applyAccount(account)
@@ -1817,6 +2059,7 @@ final class MailViewModel: ObservableObject {
               let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
             return
         }
+        cancelMicrosoftSignIn()
         accounts.remove(at: index)
         let nextIndex = min(index, accounts.count - 1)
         let nextAccount = accounts[nextIndex]
@@ -1840,6 +2083,18 @@ final class MailViewModel: ObservableObject {
     }
 
     func saveConfig() {
+        if imapAuthenticationMode == .password && passwordAuthenticationBlocked {
+            useOAuth2Authentication()
+        }
+        if MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
+            authenticationMode: imapAuthenticationMode,
+            server: imapServer,
+            refreshToken: refreshTokenInput
+        ) {
+            startMicrosoftSignIn()
+            return
+        }
+
         run {
             switch self.readPreference {
             case .automatic:
@@ -1851,6 +2106,208 @@ final class MailViewModel: ObservableObject {
             }
             self.statusText = "配置保存并验证成功：\(self.readModeLabel)"
         }
+    }
+
+    func startMicrosoftSignIn() {
+        guard !isBusy else {
+            return
+        }
+
+        reuseOAuthRegistrationIfAvailable()
+
+        let cleanClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTenant = tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "common"
+            : tenant.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanScope = scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultScope
+            : scope.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try validateClientID(cleanClientID)
+            try validateTenant(cleanTenant)
+            try validateValue(cleanScope, name: "Scope")
+            guard cleanScope.hasPrefix("https://graph.microsoft.com/") else {
+                throw MailReaderError.config("Microsoft 登录的 Scope 必须以 https://graph.microsoft.com/ 开头")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            statusText = "Microsoft 登录尚未开始"
+            return
+        }
+
+        isBusy = true
+        errorMessage = nil
+        microsoftSignInPrompt = nil
+        statusText = "正在向 Microsoft 申请登录验证码..."
+        let authorizationScope = MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: cleanScope)
+        let signInID = UUID()
+        microsoftSignInID = signInID
+
+        microsoftSignInTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            do {
+                let authorization = try await GraphClient.requestDeviceAuthorization(
+                    clientID: cleanClientID,
+                    tenant: cleanTenant,
+                    scope: authorizationScope
+                )
+                guard self.microsoftSignInID == signInID else {
+                    return
+                }
+                guard let verificationURL = MicrosoftAuthenticationPolicy.trustedVerificationURL(
+                    authorization.verificationURI
+                ) else {
+                    throw MailReaderError.api("Microsoft 返回了不可信的登录地址")
+                }
+
+                self.microsoftSignInPrompt = MicrosoftSignInPrompt(
+                    userCode: authorization.userCode,
+                    verificationURL: verificationURL
+                )
+                self.copyMicrosoftSignInCode()
+                NSWorkspace.shared.open(verificationURL)
+                self.statusText = "登录验证码已复制；请在浏览器完成 Microsoft 登录"
+
+                let token = try await GraphClient.pollDeviceAuthorizationToken(
+                    clientID: cleanClientID,
+                    tenant: cleanTenant,
+                    authorization: authorization
+                )
+                guard self.microsoftSignInID == signInID else {
+                    return
+                }
+                guard let refreshToken = token.refreshToken, !refreshToken.isEmpty else {
+                    throw MailReaderError.authentication("Microsoft 登录未返回 Refresh Token")
+                }
+
+                self.statusText = "Microsoft 登录成功，正在验证邮件读取权限..."
+                _ = try await GraphClient.listMessages(
+                    accessToken: token.accessToken,
+                    folder: self.normalizedGraphFolder(),
+                    top: 1,
+                    pages: 1,
+                    includeBody: false,
+                    unreadOnly: false,
+                    allowRemoteImages: false
+                )
+                guard self.microsoftSignInID == signInID else {
+                    return
+                }
+
+                let graphConfig = MailConfig(
+                    clientID: cleanClientID,
+                    refreshToken: refreshToken,
+                    tenant: cleanTenant,
+                    scope: cleanScope,
+                    clientSecret: nil,
+                    cacheFile: self.store.cacheFile
+                )
+                let lifetime = max(300, min(token.expiresIn ?? 3_600, 3_600))
+                self.readPreference = .graph
+                self.readMode = .graph
+                self.imapAuthenticationMode = .oauth2
+                self.imapPassword = ""
+                self.clientSecret = ""
+                self.refreshTokenInput = refreshToken
+                self.hasRefreshToken = true
+                self.graphAccessTokenCache = (
+                    key: self.graphTokenCacheKey(config: graphConfig),
+                    token: token.accessToken,
+                    expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
+                )
+                try self.persistCurrentAccount(
+                    graphConfig: graphConfig,
+                    refreshToken: refreshToken,
+                    preference: .graph
+                )
+
+                self.clearMicrosoftSignInCodeFromPasteboard()
+                self.microsoftSignInPrompt = nil
+                self.isAutomaticRefreshBlocked = false
+                self.statusText = "Microsoft 登录和 Mail.Read 验证成功；旧邮箱密码已从该账号配置中清除"
+            } catch is CancellationError {
+                if self.microsoftSignInID == signInID {
+                    self.clearMicrosoftSignInCodeFromPasteboard()
+                    self.microsoftSignInPrompt = nil
+                    self.statusText = "已取消 Microsoft 登录"
+                }
+            } catch {
+                if self.microsoftSignInID == signInID {
+                    self.clearMicrosoftSignInCodeFromPasteboard()
+                    self.microsoftSignInPrompt = nil
+                    self.errorMessage = error.localizedDescription
+                    self.isAutomaticRefreshBlocked = true
+                    self.statusText = "Microsoft 登录未完成；请检查 Client ID 或重新尝试"
+                }
+            }
+            if self.microsoftSignInID == signInID {
+                self.isBusy = false
+                self.microsoftSignInTask = nil
+                self.microsoftSignInID = nil
+            }
+        }
+    }
+
+    func cancelMicrosoftSignIn() {
+        guard microsoftSignInTask != nil || microsoftSignInPrompt != nil else {
+            return
+        }
+        microsoftSignInTask?.cancel()
+        microsoftSignInTask = nil
+        microsoftSignInID = nil
+        clearMicrosoftSignInCodeFromPasteboard()
+        microsoftSignInPrompt = nil
+        isBusy = false
+        statusText = "已取消 Microsoft 登录"
+    }
+
+    func copyMicrosoftSignInCode() {
+        guard let code = microsoftSignInPrompt?.userCode else {
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+    }
+
+    private func clearMicrosoftSignInCodeFromPasteboard() {
+        guard let code = microsoftSignInPrompt?.userCode,
+              NSPasteboard.general.string(forType: .string) == code else {
+            return
+        }
+        NSPasteboard.general.clearContents()
+    }
+
+    func reopenMicrosoftSignInPage() {
+        guard let url = microsoftSignInPrompt?.verificationURL else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func useOAuth2Authentication() {
+        let shouldClearPassword = passwordAuthenticationBlocked
+        imapAuthenticationMode = .oauth2
+        if shouldClearPassword {
+            imapPassword = ""
+        }
+        reuseOAuthRegistrationIfAvailable()
+        errorMessage = nil
+        statusText = UUID(uuidString: clientID) == nil
+            ? "已切换到 OAuth2；请填写 Client ID 后点击“保存并验证”"
+            : "已切换到 OAuth2；请点击“保存并验证”"
+    }
+
+    private func reuseOAuthRegistrationIfAvailable() {
+        guard clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let template = reusableOAuthTemplate else {
+            return
+        }
+        clientID = template.clientID
+        tenant = template.tenant.isEmpty ? "common" : template.tenant
+        scope = template.scope.isEmpty ? defaultScope : template.scope
+        clientSecret = ""
     }
 
     func loadMessages() {
@@ -2275,6 +2732,11 @@ final class MailViewModel: ObservableObject {
             throw MailReaderError.config("邮箱地址格式不正确")
         }
         if case .password(let password) = authentication {
+            if !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: cleanServer) {
+                throw MailReaderError.config(
+                    "Outlook/Microsoft 365 已停用 IMAP 账号密码登录。请切换到 OAuth2，并点击“使用 Microsoft 登录”。"
+                )
+            }
             try validateValue(password, name: "IMAP 密码")
             if password.isEmpty {
                 throw MailReaderError.config("缺少 IMAP 密码或应用专用密码")
@@ -2299,15 +2761,21 @@ final class MailViewModel: ObservableObject {
         )
     }
 
-    private func blankAccount(name: String) -> MailAccountProfile {
-        MailAccountProfile(
+    private func blankAccount(
+        name: String,
+        oauthTemplate: MailAccountProfile? = nil
+    ) -> MailAccountProfile {
+        let inheritedClientID = oauthTemplate.flatMap { UUID(uuidString: $0.clientID) == nil ? nil : $0.clientID } ?? ""
+        let inheritedTenant = oauthTemplate?.tenant.isEmpty == false ? oauthTemplate?.tenant ?? "common" : "common"
+        let inheritedScope = oauthTemplate?.scope.isEmpty == false ? oauthTemplate?.scope ?? defaultScope : defaultScope
+        return MailAccountProfile(
             id: UUID().uuidString,
             name: name,
             readPreference: .automatic,
             readMode: .graph,
-            clientID: "",
-            tenant: "common",
-            scope: defaultScope,
+            clientID: inheritedClientID,
+            tenant: inheritedTenant,
+            scope: inheritedScope,
             clientSecret: "",
             refreshToken: "",
             emailAddress: "",
@@ -2429,10 +2897,14 @@ final class MailViewModel: ObservableObject {
             if account.imapAuthenticationMode == .oauth2 {
                 return account.emailAddress.contains("@") && UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
             }
-            return account.emailAddress.contains("@") && !account.imapPassword.isEmpty
+            return MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: account.imapServer)
+                && account.emailAddress.contains("@")
+                && !account.imapPassword.isEmpty
         case .automatic:
             if account.imapAuthenticationMode == .password {
-                return account.emailAddress.contains("@") && !account.imapPassword.isEmpty
+                return MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: account.imapServer)
+                    && account.emailAddress.contains("@")
+                    && !account.imapPassword.isEmpty
             }
             return UUID(uuidString: account.clientID) != nil && account.refreshToken.count >= 40
         }
@@ -2642,11 +3114,19 @@ struct SidebarView: View {
                         Button {
                             model.saveConfig()
                         } label: {
-                            Label("保存并验证", systemImage: "checkmark.shield")
+                            Label(
+                                model.isBusy ? "正在验证..." : "保存并验证",
+                                systemImage: model.isBusy ? "hourglass" : "checkmark.shield"
+                            )
                                 .frame(maxWidth: .infinity)
                         }
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut("s", modifiers: [.command])
+                            .disabled(model.isBusy)
+
+                        if model.microsoftSignInPrompt != nil {
+                            MicrosoftSignInProgressView()
+                        }
                     }
                 }
 
@@ -2806,13 +3286,7 @@ struct AutomaticCredentialFields: View {
                     hideHelp: "隐藏 Refresh Token"
                 )
             } else {
-                SecretField(
-                    placeholder: "邮箱密码 / 应用专用密码",
-                    text: $model.imapPassword,
-                    isRevealed: $model.showIMAPPassword,
-                    revealHelp: "显示 IMAP 密码",
-                    hideHelp: "隐藏 IMAP 密码"
-                )
+                IMAPPasswordCredentialField()
             }
         }
     }
@@ -2860,14 +3334,70 @@ struct IMAPCredentialFields: View {
                     hideHelp: "隐藏 Refresh Token"
                 )
             } else {
-                SecretField(
-                    placeholder: "邮箱密码 / 应用专用密码",
-                    text: $model.imapPassword,
-                    isRevealed: $model.showIMAPPassword,
-                    revealHelp: "显示 IMAP 密码",
-                    hideHelp: "隐藏 IMAP 密码"
-                )
+                IMAPPasswordCredentialField()
             }
+        }
+    }
+}
+
+struct MicrosoftSignInProgressView: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        if let prompt = model.microsoftSignInPrompt {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("请在浏览器完成 Microsoft 登录")
+                        .font(.caption.weight(.semibold))
+                }
+                Text(prompt.userCode)
+                    .font(.system(.title3, design: .monospaced).weight(.bold))
+                    .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Button("复制验证码") {
+                        model.copyMicrosoftSignInCode()
+                    }
+                    Button("重新打开网页") {
+                        model.reopenMicrosoftSignInPage()
+                    }
+                    Button("取消", role: .cancel) {
+                        model.cancelMicrosoftSignIn()
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(10)
+            .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+    }
+}
+
+struct IMAPPasswordCredentialField: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        if model.passwordAuthenticationBlocked {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(
+                    "Microsoft 邮箱不支持账号密码登录",
+                    systemImage: "exclamationmark.shield.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                Text("点击“保存并验证”后，将通过 Microsoft 网页完成授权。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            SecretField(
+                placeholder: "邮箱密码 / 应用专用密码",
+                text: $model.imapPassword,
+                isRevealed: $model.showIMAPPassword,
+                revealHelp: "显示 IMAP 密码",
+                hideHelp: "隐藏 IMAP 密码"
+            )
         }
     }
 }

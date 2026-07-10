@@ -13,6 +13,7 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 EXECUTABLE="$MACOS_DIR/$APP_NAME"
 INSTALL_PATH="/Applications/$APP_NAME.app"
 INSTALL_APP="${INSTALL_APP:-1}"
+FINAL_APP_PATH="$APP_PATH"
 ICON_NAME="MicrosoftMailReader"
 ICONSET_DIR="$BUILD_DIR/$ICON_NAME.iconset"
 ICON_PNG="$BUILD_DIR/$ICON_NAME-1024.png"
@@ -154,9 +155,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>
@@ -178,10 +179,13 @@ if [ "$INSTALL_APP" = "1" ]; then
 
   /usr/bin/rsync -a --delete "$APP_PATH/" "$INSTALL_PATH/"
   codesign --verify --deep --strict "$INSTALL_PATH"
+  FINAL_APP_PATH="$INSTALL_PATH"
+  rm -rf "$APP_PATH" "$BUILD_DIR"
   echo "已安装: $INSTALL_PATH"
+  echo "已清理构建副本，仅保留 /Applications 主入口。"
 else
   echo "跳过安装: INSTALL_APP=0"
 fi
 
-echo "构建完成: $APP_PATH"
+echo "构建完成: $FINAL_APP_PATH"
 echo "验收通过: 原生 SwiftUI .app bundle 存在，入口可执行，Info.plist 有效，签名校验通过。"

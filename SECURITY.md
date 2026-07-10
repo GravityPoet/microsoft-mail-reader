@@ -31,3 +31,5 @@ Do not commit:
 - The optional web UI binds only to `127.0.0.1`.
 - The project does not send mail, delete mail, or mark mail as read.
 - IMAP OAuth2 credentials are sent only to Microsoft identity and the configured IMAP server. Password mode should be used only with a trusted server that explicitly supports password or app-password authentication.
+- Native Microsoft sign-in uses the OAuth 2.0 device authorization flow. The app accepts only HTTPS verification URLs on `microsoft.com` subdomains, keeps device codes and access tokens in memory, and persists only the refresh token needed for later read-only access.
+- Password authentication is rejected locally for Outlook/Microsoft 365 IMAP hosts before a password can be sent. After a successful Microsoft Graph sign-in, any saved IMAP password for that account is removed.

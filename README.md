@@ -12,6 +12,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 
 - Native macOS SwiftUI app window.
 - Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
+- Built-in Microsoft device-code sign-in that is started by **Save and validate** only when a refresh token is missing.
 - Automatic native read routing: reuse the last successful mode, fall back only for permission mismatches, and keep Graph/IMAP overrides in Advanced Settings.
 - IMAP over SSL/TLS with OAuth2 or password authentication.
 - Python CLI for scripted reads.
@@ -37,13 +38,15 @@ Python CLI / local web UI:
 Microsoft Graph setup:
 
 - A Microsoft Entra / Azure app client id.
-- A refresh token already authorized for delegated Microsoft Graph `Mail.Read`.
+- The app registration must allow public client flows and delegated Microsoft Graph `Mail.Read` access.
+- For personal Outlook.com accounts, the app registration must support personal Microsoft accounts.
+- The native app uses an entered refresh token directly. If it is left empty, **Save and validate** opens the official Microsoft sign-in page and obtains one automatically.
 
 IMAP setup:
 
 - Email address.
 - For Microsoft mailboxes: client id plus a refresh token authorized for delegated `https://outlook.office.com/IMAP.AccessAsUser.All` access.
-- For servers that still allow password authentication: mailbox password or app-specific password.
+- For non-Microsoft servers that still allow password authentication: mailbox password or app-specific password.
 - IMAP server and port. Outlook.com uses `outlook.office365.com` on port `993` with SSL/TLS and requires OAuth2/Modern Auth.
 
 ## Configuration
@@ -107,6 +110,15 @@ open "/Applications/Microsoft Mail Reader.app"
 
 The native app defaults to automatic routing. OAuth2 accounts reuse the last successful protocol and switch only when Microsoft reports that the required mail permission is unavailable. Password authentication always uses IMAP. An email address is optional for Graph but required before automatic mode can fall back to IMAP.
 
+To add a Microsoft account without manually creating a refresh token:
+
+1. Register a public client application in Microsoft Entra and copy its Application (client) ID. Enable **Allow public client flows** and add delegated Microsoft Graph `Mail.Read` permission.
+2. Add a new account in the native app, leave authentication on `OAuth2`, and enter the Client ID.
+3. Click **Save and validate**. With no refresh token present, the app copies the short login code and opens Microsoft's official device-login page. If a refresh token is already present, it validates it directly without showing the web sign-in flow.
+4. Complete sign-in and consent in the browser. The app validates `Mail.Read`, stores the refresh token locally with user-only permissions, switches the account to Graph, and removes any saved IMAP password for that account.
+
+The app blocks password authentication before any network request when the IMAP server is an Outlook/Microsoft 365 server. Microsoft disabled Basic Authentication for Outlook.com, so a password that works on the web cannot be used as an IMAP `LOGIN` credential. In this case, **Save and validate** changes the account to OAuth2 and starts web sign-in only if no refresh token is available. Password mode remains available for other IMAP servers that explicitly support it.
+
 ## Python CLI
 
 Read recent inbox messages:
@@ -147,6 +159,7 @@ By default it listens only on `127.0.0.1` and protects `/api/*` endpoints with a
 
 - Never share refresh tokens, access tokens, `.env`, or `.ms-mail-token-cache.json`.
 - Never share `.mail-accounts.json`; it can contain multiple saved refresh tokens and IMAP passwords.
+- Device login codes and access tokens are kept only in memory. The login code is copied to the clipboard only after the user starts sign-in.
 - Microsoft may return a rotated refresh token. This project caches it locally in `.ms-mail-token-cache.json` with `0600` permissions.
 - Graph mode requests delegated Graph read access. IMAP OAuth2 exchanges the saved refresh token for an access token and authenticates with SASL XOAUTH2; password mode sends the configured password only to the selected IMAP server over SSL/TLS.
 - The native app is ad-hoc signed for local use. Public distribution to other Macs requires Developer ID signing, notarization, and stapling.

@@ -78,6 +78,82 @@ struct NativeMailReaderLogicTests {
         try expect(MailReaderError.config("missing").pausesAutomaticRefresh, "配置错误应暂停自动更新")
         try expect(!MailReaderError.api("temporary").pausesAutomaticRefresh, "临时 API 错误应允许下次重试")
 
+        try expect(
+            !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: "outlook.office365.com"),
+            "Outlook IMAP 必须禁止账号密码认证"
+        )
+        try expect(
+            !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: " IMAP-MAIL.OUTLOOK.COM "),
+            "旧 Outlook IMAP 主机也必须禁止账号密码认证"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: "imap.example.com"),
+            "非 Microsoft IMAP 服务器仍可使用密码认证"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: "https://graph.microsoft.com/Mail.Read")
+                == "https://graph.microsoft.com/Mail.Read offline_access",
+            "设备授权必须申请 refresh token"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.deviceAuthorizationScope(
+                graphScope: "https://graph.microsoft.com/Mail.Read offline_access"
+            ) == "https://graph.microsoft.com/Mail.Read offline_access",
+            "设备授权不能重复追加 offline_access"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.trustedVerificationURL("https://microsoft.com/devicelogin") != nil,
+            "必须接受 Microsoft 官方设备登录地址"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.trustedVerificationURL("https://microsoft.com.evil.example/devicelogin") == nil,
+            "必须拒绝伪造的 Microsoft 登录域名"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.pollingDisposition(errorCode: "authorization_pending") == .pending,
+            "等待用户完成授权时必须继续轮询"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.pollingDisposition(errorCode: "slow_down") == .slowDown,
+            "服务端要求降速时必须增加轮询间隔"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.pollingDisposition(errorCode: "authorization_declined") == .declined,
+            "用户拒绝授权时必须停止轮询"
+        )
+        try expect(
+            !MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
+                authenticationMode: .oauth2,
+                server: "outlook.office365.com",
+                refreshToken: String(repeating: "r", count: 40)
+            ),
+            "已有 Refresh Token 时保存必须直接验证"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
+                authenticationMode: .oauth2,
+                server: "outlook.office365.com",
+                refreshToken: ""
+            ),
+            "OAuth2 缺少 Refresh Token 时保存才启动网页登录"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
+                authenticationMode: .password,
+                server: "outlook.office365.com",
+                refreshToken: ""
+            ),
+            "Microsoft 密码模式必须在保存时转入网页登录"
+        )
+        try expect(
+            !MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
+                authenticationMode: .password,
+                server: "imap.example.com",
+                refreshToken: ""
+            ),
+            "其他 IMAP 密码模式不能启动 Microsoft 网页登录"
+        )
+
         let legacyJSON = Data(#"{"id":"legacy","name":"Legacy","readMode":"imap"}"#.utf8)
         let legacyAccount = try JSONDecoder().decode(MailAccountProfile.self, from: legacyJSON)
         try expect(legacyAccount.readPreference == .automatic, "旧账号应迁移为自动偏好")
