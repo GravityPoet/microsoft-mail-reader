@@ -3146,6 +3146,7 @@ struct SidebarView: View {
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut("s", modifiers: [.command])
                             .disabled(model.isBusy)
+                            .acceptsFirstMouse()
 
                         if model.microsoftSignInPrompt != nil {
                             MicrosoftSignInProgressView()
@@ -3194,6 +3195,7 @@ struct SidebarView: View {
                         }
                             .buttonStyle(.borderedProminent)
                             .disabled(model.isBusy)
+                            .acceptsFirstMouse()
                     }
                 }
 
@@ -3452,6 +3454,30 @@ struct SecretField: View {
     }
 }
 
+private struct FirstMouseHostingView<Content: View>: NSViewRepresentable {
+    final class HostingView: NSHostingView<Content> {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+    }
+
+    let content: Content
+
+    func makeNSView(context: Context) -> HostingView {
+        HostingView(rootView: content)
+    }
+
+    func updateNSView(_ nsView: HostingView, context: Context) {
+        nsView.rootView = content
+    }
+}
+
+private extension View {
+    func acceptsFirstMouse() -> some View {
+        FirstMouseHostingView(content: self)
+    }
+}
+
 struct MicrosoftMark: View {
     private let colors = [
         Color(red: 0.95, green: 0.31, blue: 0.13),
@@ -3516,6 +3542,7 @@ struct DashboardHeaderView: View {
             .controlSize(.large)
             .disabled(model.isBusy)
             .help("立即刷新当前账号的邮件")
+            .acceptsFirstMouse()
         }
         .padding(12)
         .background(Color(nsColor: .textBackgroundColor).opacity(0.96), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
