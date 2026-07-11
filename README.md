@@ -37,7 +37,7 @@ Python CLI / local web UI:
 
 Microsoft Graph setup:
 
-- A Microsoft Entra / Azure app client id.
+- The bundled Microsoft Entra / Azure public client id, or another compatible app client id entered in Advanced Settings.
 - The app registration must allow public client flows and delegated Microsoft Graph `Mail.Read` access.
 - For personal Outlook.com accounts, the app registration must support personal Microsoft accounts.
 - The native app uses an entered refresh token directly. If it is left empty, **Save and validate** opens the official Microsoft sign-in page and obtains one automatically.
@@ -112,8 +112,8 @@ The native app defaults to automatic routing. OAuth2 accounts reuse the last suc
 
 To add a Microsoft account without manually creating a refresh token:
 
-1. Register a public client application in Microsoft Entra and copy its Application (client) ID. Enable **Allow public client flows** and add delegated Microsoft Graph `Mail.Read` permission.
-2. Add a new account in the native app, leave authentication on `OAuth2`, and enter the Client ID.
+1. Add a new account in the native app and leave authentication on `OAuth2`. The bundled public Client ID is filled automatically; a different compatible Client ID can be entered in **Advanced Settings**.
+2. If you use a different app registration, enable **Allow public client flows**, add delegated Microsoft Graph `Mail.Read` permission, and replace the Client ID in **Advanced Settings**.
 3. Click **Save and validate**. With no refresh token present, the app copies the short login code and opens Microsoft's official device-login page. If a refresh token is already present, it validates it directly without showing the web sign-in flow.
 4. Complete sign-in and consent in the browser. The app validates `Mail.Read`, stores the refresh token locally with user-only permissions, switches the account to Graph, and removes any saved IMAP password for that account.
 

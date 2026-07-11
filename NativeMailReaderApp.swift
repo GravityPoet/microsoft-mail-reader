@@ -12,6 +12,7 @@ private let defaultIMAPScope = "https://outlook.office.com/IMAP.AccessAsUser.All
 private let graphBaseURL = "https://graph.microsoft.com/v1.0"
 private let defaultIMAPServer = "outlook.office365.com"
 private let defaultIMAPPort = 993
+private let defaultClientID = "9e5f94bc-e8a4-4e73-b8be-63364c29d753"
 private let placeholderClientID = "00000000-0000-0000-0000-000000000000"
 private let placeholderRefreshToken = "PASTE_REFRESH_TOKEN_HERE"
 private let automaticRefreshInterval: TimeInterval = 60
@@ -220,6 +221,15 @@ struct MailMessage: Identifiable, Hashable, Sendable {
     let bodyPreview: String
     let body: String
     let bodyHTML: String
+}
+
+struct MessageSelectionPolicy {
+    static func selectionAfterReload(previousID: String?, loadedIDs: Set<String>) -> String? {
+        guard let previousID, loadedIDs.contains(previousID) else {
+            return nil
+        }
+        return previousID
+    }
 }
 
 private enum MailTimeFormatter {
@@ -574,7 +584,7 @@ final class ConfigStore {
             try FileManager.default.copyItem(at: template, to: envFile)
         } else {
             let fallback = [
-                "MS_CLIENT_ID=00000000-0000-0000-0000-000000000000",
+                "MS_CLIENT_ID=\(defaultClientID)",
                 "MS_TENANT=common",
                 "MS_SCOPE=\(defaultScope)",
                 "MS_REFRESH_TOKEN=PASTE_REFRESH_TOKEN_HERE",
@@ -667,7 +677,7 @@ final class ConfigStore {
     private func legacyAccountState() throws -> MailAccountStorePayload {
         let env = try loadEnv()
         let rawClientID = env["MS_CLIENT_ID"] ?? ""
-        let clientID = rawClientID == placeholderClientID ? "" : rawClientID
+        let clientID = rawClientID == placeholderClientID || rawClientID.isEmpty ? defaultClientID : rawClientID
         let token = readCachedRefreshToken() ?? legacyEnvRefreshToken(env)
         guard !clientID.isEmpty || !token.isEmpty else {
             return MailAccountStorePayload(selectedAccountID: nil, accounts: [])
@@ -2535,8 +2545,10 @@ final class MailViewModel: ObservableObject {
 
         let loadedIDs = Set(loaded.map(\.id))
         locallyViewedMessageIDs.formIntersection(loadedIDs)
-        let nextSelection = previousSelection.flatMap { loadedIDs.contains($0) ? $0 : nil } ?? loaded.first?.id
-        selectMessage(id: nextSelection)
+        selectedMessageID = MessageSelectionPolicy.selectionAfterReload(
+            previousID: previousSelection,
+            loadedIDs: loadedIDs
+        )
     }
 
     func selectMessage(id: MailMessage.ID?) {
@@ -2766,7 +2778,8 @@ final class MailViewModel: ObservableObject {
         name: String,
         oauthTemplate: MailAccountProfile? = nil
     ) -> MailAccountProfile {
-        let inheritedClientID = oauthTemplate.flatMap { UUID(uuidString: $0.clientID) == nil ? nil : $0.clientID } ?? ""
+        let inheritedClientID = oauthTemplate.flatMap { UUID(uuidString: $0.clientID) == nil ? nil : $0.clientID }
+            ?? defaultClientID
         let inheritedTenant = oauthTemplate?.tenant.isEmpty == false ? oauthTemplate?.tenant ?? "common" : "common"
         let inheritedScope = oauthTemplate?.scope.isEmpty == false ? oauthTemplate?.scope ?? defaultScope : defaultScope
         return MailAccountProfile(
@@ -3084,6 +3097,15 @@ struct SidebarView: View {
                                 .help("自动模式复用上次成功方式，只在权限不匹配时尝试另一种方式")
 
                                 if model.readPreference == .graph || model.imapAuthenticationMode == .oauth2 {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("应用 Client ID")
+                                            .font(.caption.weight(.medium))
+                                        TextField("Microsoft 应用 Client ID", text: $model.clientID)
+                                            .textFieldStyle(.roundedBorder)
+                                        Text("默认已填写；所有账号通常共用同一个 Client ID，新账号也会自动复用。")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                     TextField("Tenant", text: $model.tenant)
                                         .textFieldStyle(.roundedBorder)
                                 }
@@ -3136,22 +3158,27 @@ struct SidebarView: View {
                 SidebarSection(title: "读取选项", systemImage: "slider.horizontal.3") {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("只看未读", isOn: $model.unreadOnly)
-                        Toggle("读取完整正文", isOn: $model.includeBody)
-                        DisclosureGroup("更多读取选项", isExpanded: $showReadOptions) {
+                        Stepper(value: $model.top, in: 1...50) {
+                            Text("每页邮件: \(model.top) 封")
+                        }
+                        Stepper(value: $model.pages, in: 1...5) {
+                            Text("读取页数: \(model.pages) 页")
+                        }
+                        DisclosureGroup("高级读取设置", isExpanded: $showReadOptions) {
                             VStack(alignment: .leading, spacing: 10) {
+                                Toggle("读取完整正文（默认开启）", isOn: $model.includeBody)
+                                Text("邮件文件夹")
+                                    .font(.caption.weight(.medium))
                                 TextField(
                                     model.readPreference == .imap || (model.readPreference == .automatic && model.readMode == .imap)
-                                        ? "文件夹，例如 INBOX 或 Junk"
-                                        : "文件夹，例如 inbox",
+                                        ? "收件箱（INBOX）"
+                                        : "收件箱（inbox）",
                                     text: $model.folder
                                 )
                                     .textFieldStyle(.roundedBorder)
-                                Stepper(value: $model.top, in: 1...50) {
-                                    Text("每页数量: \(model.top)")
-                                }
-                                Stepper(value: $model.pages, in: 1...5) {
-                                    Text("页数: \(model.pages)")
-                                }
+                                Text("inbox 就是“收件箱”。留空或填写 inbox 都会读取收件箱；也可以填写其他邮件文件夹名称。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 Toggle("加载远程图片", isOn: $model.allowRemoteImages)
                                 Text("默认关闭，避免邮件图片服务器记录你的打开行为。打开后需要重新读取邮件。")
                                     .font(.caption)
@@ -3277,8 +3304,6 @@ struct AutomaticCredentialFields: View {
             )
             .textFieldStyle(.roundedBorder)
             if model.imapAuthenticationMode == .oauth2 {
-                TextField("Client ID", text: $model.clientID)
-                    .textFieldStyle(.roundedBorder)
                 SecretField(
                     placeholder: "Refresh Token",
                     text: $model.refreshTokenInput,
@@ -3298,8 +3323,6 @@ struct GraphCredentialFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField("Client ID", text: $model.clientID)
-                .textFieldStyle(.roundedBorder)
             SecretField(
                 placeholder: "Refresh Token",
                 text: $model.refreshTokenInput,
@@ -3325,8 +3348,6 @@ struct IMAPCredentialFields: View {
             TextField("邮箱地址", text: $model.emailAddress)
                 .textFieldStyle(.roundedBorder)
             if model.imapAuthenticationMode == .oauth2 {
-                TextField("Client ID", text: $model.clientID)
-                    .textFieldStyle(.roundedBorder)
                 SecretField(
                     placeholder: "Refresh Token",
                     text: $model.refreshTokenInput,
@@ -3474,19 +3495,25 @@ struct DashboardHeaderView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            SummaryMetric(title: "模式", value: model.readModeLabel, systemImage: model.readModeSystemImage)
-            SummaryMetric(title: "邮件", value: "\(model.messages.count)", systemImage: "envelope")
-            SummaryMetric(title: "未查看", value: "\(model.unreadCount)", systemImage: "envelope.badge")
-            if model.isBusy {
-                ProgressView()
-                    .controlSize(.small)
-            }
             Button {
                 model.loadMessages()
             } label: {
-                Label(model.isBusy ? "刷新中..." : "刷新", systemImage: model.isBusy ? "hourglass" : "arrow.clockwise")
+                HStack(spacing: 8) {
+                    if model.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .bold))
+                    }
+                    Text(model.isBusy ? "正在刷新" : "刷新邮件")
+                        .fontWeight(.semibold)
+                }
+                .frame(minWidth: 104, minHeight: 30)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
             .disabled(model.isBusy)
             .help("立即刷新当前账号的邮件")
         }
@@ -3497,33 +3524,6 @@ struct DashboardHeaderView: View {
                 .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.035), radius: 8, y: 2)
-    }
-}
-
-struct SummaryMetric: View {
-    let title: String
-    let value: String
-    let systemImage: String
-
-    var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 22, height: 22)
-                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(value)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .background(Color.accentColor.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 

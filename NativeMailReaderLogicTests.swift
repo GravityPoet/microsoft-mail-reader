@@ -179,6 +179,20 @@ struct NativeMailReaderLogicTests {
             "账号名称必须限制长度"
         )
 
+        let loadedMessageIDs: Set<String> = ["first", "second"]
+        try expect(
+            MessageSelectionPolicy.selectionAfterReload(previousID: nil, loadedIDs: loadedMessageIDs) == nil,
+            "首次读取邮件时不能自动选中第一封"
+        )
+        try expect(
+            MessageSelectionPolicy.selectionAfterReload(previousID: "second", loadedIDs: loadedMessageIDs) == "second",
+            "刷新后应保留仍然存在的用户选择"
+        )
+        try expect(
+            MessageSelectionPolicy.selectionAfterReload(previousID: "missing", loadedIDs: loadedMessageIDs) == nil,
+            "已消失的邮件不能继续保持选中"
+        )
+
         print("NativeMailReaderLogicTests: \(passed) passed")
     }
 
