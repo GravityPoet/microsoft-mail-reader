@@ -1883,7 +1883,7 @@ final class MailViewModel: ObservableObject {
     @Published var showIMAPPassword = false
 
     @Published var folder = "inbox"
-    @Published var top = 10
+    @Published var top = 20
     @Published var pages = 1
     @Published var unreadOnly = false
     @Published var includeBody = true
