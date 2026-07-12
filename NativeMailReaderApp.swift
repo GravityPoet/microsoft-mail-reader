@@ -537,6 +537,16 @@ struct MicrosoftAuthenticationPolicy {
     }
 }
 
+struct SaveAndLoadWorkflow {
+    static func run<Result>(
+        validate: () async throws -> Void,
+        load: () async throws -> Result
+    ) async rethrows -> Result {
+        try await validate()
+        return try await load()
+    }
+}
+
 struct AccountNamePolicy {
     static let maximumLength = 80
 
@@ -2106,16 +2116,26 @@ final class MailViewModel: ObservableObject {
             return
         }
 
+        let startedAt = Date()
         run {
-            switch self.readPreference {
-            case .automatic:
-                try await self.validateAutomaticConfiguration()
-            case .graph:
-                try await self.validateGraphConfiguration(preference: .graph)
-            case .imap:
-                try await self.validateIMAPConfiguration(preference: .imap)
+            let outcome = try await SaveAndLoadWorkflow.run {
+                switch self.readPreference {
+                case .automatic:
+                    try await self.validateAutomaticConfiguration()
+                case .graph:
+                    try await self.validateGraphConfiguration(preference: .graph)
+                case .imap:
+                    try await self.validateIMAPConfiguration(preference: .imap)
+                }
+            } load: {
+                try await self.loadMessagesForCurrentPreference()
             }
-            self.statusText = "配置保存并验证成功：\(self.readModeLabel)"
+            self.replaceMessages(with: outcome.messages)
+            self.statusText = self.messageLoadStatus(
+                outcome,
+                startedAt: startedAt,
+                prefix: "配置保存并验证成功"
+            )
         }
     }
 
@@ -2193,15 +2213,16 @@ final class MailViewModel: ObservableObject {
                     throw MailReaderError.authentication("Microsoft 登录未返回 Refresh Token")
                 }
 
-                self.statusText = "Microsoft 登录成功，正在验证邮件读取权限..."
-                _ = try await GraphClient.listMessages(
+                let loadStartedAt = Date()
+                self.statusText = "Microsoft 登录成功，正在读取邮件..."
+                let loadedMessages = try await GraphClient.listMessages(
                     accessToken: token.accessToken,
                     folder: self.normalizedGraphFolder(),
-                    top: 1,
-                    pages: 1,
-                    includeBody: false,
-                    unreadOnly: false,
-                    allowRemoteImages: false
+                    top: self.top,
+                    pages: self.pages,
+                    includeBody: self.includeBody,
+                    unreadOnly: self.unreadOnly,
+                    allowRemoteImages: self.allowRemoteImages
                 )
                 guard self.microsoftSignInID == signInID else {
                     return
@@ -2234,10 +2255,16 @@ final class MailViewModel: ObservableObject {
                     preference: .graph
                 )
 
+                let outcome = (messages: loadedMessages, timingDetail: "")
+                self.replaceMessages(with: loadedMessages)
                 self.clearMicrosoftSignInCodeFromPasteboard()
                 self.microsoftSignInPrompt = nil
                 self.isAutomaticRefreshBlocked = false
-                self.statusText = "Microsoft 登录和 Mail.Read 验证成功；旧邮箱密码已从该账号配置中清除"
+                self.statusText = self.messageLoadStatus(
+                    outcome,
+                    startedAt: loadStartedAt,
+                    prefix: "Microsoft 登录和 Mail.Read 验证成功"
+                )
             } catch is CancellationError {
                 if self.microsoftSignInID == signInID {
                     self.clearMicrosoftSignInCodeFromPasteboard()
@@ -2324,21 +2351,36 @@ final class MailViewModel: ObservableObject {
     func loadMessages() {
         let startedAt = Date()
         run {
-            let outcome: (messages: [MailMessage], timingDetail: String)
-            switch self.readPreference {
-            case .automatic:
-                outcome = try await self.loadMessagesAutomatically()
-            case .graph:
-                outcome = try await self.loadGraphMessages(preference: .graph)
-            case .imap:
-                outcome = try await self.loadIMAPMessages(preference: .imap)
-            }
+            let outcome = try await self.loadMessagesForCurrentPreference()
             self.replaceMessages(with: outcome.messages)
-            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-            self.statusText = outcome.messages.isEmpty
-                ? "没有读取到邮件（\(elapsed) 秒\(outcome.timingDetail)）"
-                : "已通过 \(self.readModeLabel) 读取 \(outcome.messages.count) 封邮件（\(elapsed) 秒\(outcome.timingDetail)）"
+            self.statusText = self.messageLoadStatus(outcome, startedAt: startedAt)
         }
+    }
+
+    private func loadMessagesForCurrentPreference() async throws -> (messages: [MailMessage], timingDetail: String) {
+        switch readPreference {
+        case .automatic:
+            return try await loadMessagesAutomatically()
+        case .graph:
+            return try await loadGraphMessages(preference: .graph)
+        case .imap:
+            return try await loadIMAPMessages(preference: .imap)
+        }
+    }
+
+    private func messageLoadStatus(
+        _ outcome: (messages: [MailMessage], timingDetail: String),
+        startedAt: Date,
+        prefix: String? = nil
+    ) -> String {
+        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+        let result = outcome.messages.isEmpty
+            ? "没有读取到邮件（\(elapsed) 秒\(outcome.timingDetail)）"
+            : "已通过 \(readModeLabel) 读取 \(outcome.messages.count) 封邮件（\(elapsed) 秒\(outcome.timingDetail)）"
+        guard let prefix else {
+            return result
+        }
+        return "\(prefix)；\(result)"
     }
 
     private func validateAutomaticConfiguration() async throws {

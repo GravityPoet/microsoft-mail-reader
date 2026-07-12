@@ -4,7 +4,7 @@ import Foundation
 struct NativeMailReaderLogicTests {
     private static var passed = 0
 
-    static func main() throws {
+    static func main() async throws {
         try expect(
             AutomaticReadPolicy.initialMode(authenticationMode: .password, lastSuccessfulMode: .graph, hasIMAPEmail: true) == .imap,
             "密码认证必须直接使用 IMAP"
@@ -162,6 +162,16 @@ struct NativeMailReaderLogicTests {
             "其他 IMAP 密码模式不能启动 Microsoft 网页登录"
         )
 
+        let saveRecorder = WorkflowStepRecorder()
+        let loadedCount = await SaveAndLoadWorkflow.run {
+            saveRecorder.steps.append("validate")
+        } load: {
+            saveRecorder.steps.append("load")
+            return 7
+        }
+        try expect(saveRecorder.steps == ["validate", "load"], "保存流程必须在验证成功后立即读取邮件")
+        try expect(loadedCount == 7, "保存流程必须返回完整读取结果")
+
         let legacyJSON = Data(#"{"id":"legacy","name":"Legacy","readMode":"imap"}"#.utf8)
         let legacyAccount = try JSONDecoder().decode(MailAccountProfile.self, from: legacyJSON)
         try expect(legacyAccount.readPreference == .automatic, "旧账号应迁移为自动偏好")
@@ -202,6 +212,10 @@ struct NativeMailReaderLogicTests {
         }
         passed += 1
     }
+}
+
+private final class WorkflowStepRecorder {
+    var steps: [String] = []
 }
 
 private struct TestFailure: LocalizedError {
