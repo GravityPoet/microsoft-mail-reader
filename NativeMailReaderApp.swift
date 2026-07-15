@@ -2,7 +2,9 @@ import AppKit
 import Combine
 import CoreFoundation
 import Foundation
+import Security
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 private let appName = "Microsoft Mail Reader"
@@ -20,10 +22,6 @@ private let automaticRefreshTimer = Timer.publish(every: automaticRefreshInterva
 
 private func runtimeCredential(_ value: String) -> String {
     value
-}
-
-private func optionalRuntimeCredential(_ value: String) -> String? {
-    value.isEmpty ? nil : value
 }
 
 enum MailReadMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -77,13 +75,43 @@ enum IMAPAuthenticationMode: String, Codable, CaseIterable, Identifiable, Sendab
     }
 }
 
-struct MailConfig: Sendable {
+enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable {
+    case unknown
+    case checking
+    case healthy
+    case expired
+    case permissionMismatch
+    case invalid
+    case failed
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .unknown: return "未检查"
+        case .checking: return "检查中"
+        case .healthy: return "正常"
+        case .expired: return "授权过期"
+        case .permissionMismatch: return "权限不匹配"
+        case .invalid: return "配置无效"
+        case .failed: return "失败"
+        }
+    }
+}
+
+struct MailConfig: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     let clientID: String
     let refreshToken: String
     let tenant: String
     let scope: String
     let clientSecret: String?
     let cacheFile: URL
+
+    var description: String {
+        "MailConfig(clientID: \(clientID), refreshToken: <已隐藏>, tenant: \(tenant), scope: \(scope), clientSecret: <已隐藏>)"
+    }
+
+    var debugDescription: String { description }
 }
 
 enum IMAPAuthentication: Sendable {
@@ -102,7 +130,7 @@ struct IMAPConfig: Sendable {
     let allowRemoteImages: Bool
 }
 
-struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
+struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     var id: String
     var name: String
     var readPreference: MailReadPreference
@@ -117,6 +145,10 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
     var imapPassword: String
     var imapServer: String
     var imapPort: Int
+    var healthStatus: AccountHealthStatus
+    var lastCheckedAt: Date?
+    var lastErrorSummary: String
+    var lastMessageCount: Int?
 
     var displayName: String {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -128,6 +160,12 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         }
         return clientID.isEmpty ? "未命名账号" : String(clientID.prefix(8))
     }
+
+    var description: String {
+        "MailAccountProfile(id: \(id), name: \(displayName), emailAddress: \(emailAddress), clientSecret: <已隐藏>, refreshToken: <已隐藏>, imapPassword: <已隐藏>, healthStatus: \(healthStatus.rawValue))"
+    }
+
+    var debugDescription: String { description }
 
     init(
         id: String,
@@ -143,7 +181,11 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         imapAuthenticationMode: IMAPAuthenticationMode = .oauth2,
         imapPassword: String = "",
         imapServer: String = defaultIMAPServer,
-        imapPort: Int = defaultIMAPPort
+        imapPort: Int = defaultIMAPPort,
+        healthStatus: AccountHealthStatus = .unknown,
+        lastCheckedAt: Date? = nil,
+        lastErrorSummary: String = "",
+        lastMessageCount: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -159,6 +201,10 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         self.imapPassword = imapPassword
         self.imapServer = imapServer
         self.imapPort = imapPort
+        self.healthStatus = healthStatus
+        self.lastCheckedAt = lastCheckedAt
+        self.lastErrorSummary = lastErrorSummary
+        self.lastMessageCount = lastMessageCount
     }
 
     enum CodingKeys: String, CodingKey {
@@ -176,6 +222,10 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         case imapPassword
         case imapServer
         case imapPort
+        case healthStatus
+        case lastCheckedAt
+        case lastErrorSummary
+        case lastMessageCount
     }
 
     init(from decoder: Decoder) throws {
@@ -193,6 +243,10 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         imapPassword = try container.decodeIfPresent(String.self, forKey: .imapPassword) ?? ""
         imapServer = try container.decodeIfPresent(String.self, forKey: .imapServer) ?? defaultIMAPServer
         imapPort = try container.decodeIfPresent(Int.self, forKey: .imapPort) ?? defaultIMAPPort
+        healthStatus = try container.decodeIfPresent(AccountHealthStatus.self, forKey: .healthStatus) ?? .unknown
+        lastCheckedAt = try container.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
+        lastErrorSummary = try container.decodeIfPresent(String.self, forKey: .lastErrorSummary) ?? ""
+        lastMessageCount = try container.decodeIfPresent(Int.self, forKey: .lastMessageCount)
         if let savedMode = try container.decodeIfPresent(IMAPAuthenticationMode.self, forKey: .imapAuthenticationMode) {
             imapAuthenticationMode = savedMode
         } else if readMode == .imap,
@@ -203,6 +257,25 @@ struct MailAccountProfile: Identifiable, Codable, Hashable, Sendable {
         } else {
             imapAuthenticationMode = .password
         }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(readPreference, forKey: .readPreference)
+        try container.encode(readMode, forKey: .readMode)
+        try container.encode(clientID, forKey: .clientID)
+        try container.encode(tenant, forKey: .tenant)
+        try container.encode(scope, forKey: .scope)
+        try container.encode(emailAddress, forKey: .emailAddress)
+        try container.encode(imapAuthenticationMode, forKey: .imapAuthenticationMode)
+        try container.encode(imapServer, forKey: .imapServer)
+        try container.encode(imapPort, forKey: .imapPort)
+        try container.encode(healthStatus, forKey: .healthStatus)
+        try container.encodeIfPresent(lastCheckedAt, forKey: .lastCheckedAt)
+        try container.encode(lastErrorSummary, forKey: .lastErrorSummary)
+        try container.encodeIfPresent(lastMessageCount, forKey: .lastMessageCount)
     }
 }
 
@@ -280,7 +353,7 @@ extension MailMessage {
     }
 }
 
-struct TokenResponse: Decodable, Sendable {
+struct TokenResponse: Decodable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     let accessToken: String
     let refreshToken: String?
     let expiresIn: Int?
@@ -290,6 +363,12 @@ struct TokenResponse: Decodable, Sendable {
         case refreshToken = "refresh_token"
         case expiresIn = "expires_in"
     }
+
+    var description: String {
+        "TokenResponse(accessToken: <已隐藏>, refreshToken: <已隐藏>, expiresIn: \(expiresIn.map(String.init) ?? "nil"))"
+    }
+
+    var debugDescription: String { description }
 }
 
 struct DeviceAuthorizationResponse: Decodable, Sendable {
@@ -563,23 +642,937 @@ struct AccountNamePolicy {
     }
 }
 
+struct AccountCredentialPayload: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    var clientSecret: String
+    var refreshToken: String
+    var imapPassword: String
+
+    static let empty = AccountCredentialPayload(clientSecret: "", refreshToken: "", imapPassword: "")
+
+    init(clientSecret: String, refreshToken: String, imapPassword: String) {
+        self.clientSecret = clientSecret
+        self.refreshToken = refreshToken
+        self.imapPassword = imapPassword
+    }
+
+    init(account: MailAccountProfile) {
+        self.init(
+            clientSecret: account.clientSecret,
+            refreshToken: account.refreshToken,
+            imapPassword: account.imapPassword
+        )
+    }
+
+    var isEmpty: Bool {
+        clientSecret.isEmpty && refreshToken.isEmpty && imapPassword.isEmpty
+    }
+
+    var description: String {
+        "AccountCredentialPayload(clientSecret: <已隐藏>, refreshToken: <已隐藏>, imapPassword: <已隐藏>)"
+    }
+
+    var debugDescription: String { description }
+
+    func applying(to account: MailAccountProfile) -> MailAccountProfile {
+        var hydrated = account
+        hydrated.clientSecret = clientSecret
+        hydrated.refreshToken = refreshToken
+        hydrated.imapPassword = imapPassword
+        return hydrated
+    }
+
+    func mergingNonEmpty(_ newer: AccountCredentialPayload) -> AccountCredentialPayload {
+        AccountCredentialPayload(
+            clientSecret: newer.clientSecret.isEmpty ? clientSecret : newer.clientSecret,
+            refreshToken: newer.refreshToken.isEmpty ? refreshToken : newer.refreshToken,
+            imapPassword: newer.imapPassword.isEmpty ? imapPassword : newer.imapPassword
+        )
+    }
+}
+
+protocol AccountCredentialVault: AnyObject {
+    func loadCredentials(accountID: String) throws -> AccountCredentialPayload?
+    func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws
+    func deleteCredentials(accountID: String) throws
+}
+
+enum AccountCredentialVaultError: LocalizedError {
+    case keychain(OSStatus)
+    case invalidData
+
+    var errorDescription: String? {
+        switch self {
+        case .keychain(let status):
+            let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
+            return "无法访问 macOS 钥匙串：\(message)"
+        case .invalidData:
+            return "macOS 钥匙串中的账号凭据格式无效"
+        }
+    }
+}
+
+final class KeychainAccountCredentialVault: AccountCredentialVault {
+    private let service: String
+
+    init(service: String = "com.evans.microsoft-mail-reader.native.accounts") {
+        self.service = service
+    }
+
+    func loadCredentials(accountID: String) throws -> AccountCredentialPayload? {
+        var query = baseQuery(accountID: accountID)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess else {
+            throw AccountCredentialVaultError.keychain(status)
+        }
+        guard let data = result as? Data,
+              let payload = try? JSONDecoder().decode(AccountCredentialPayload.self, from: data) else {
+            throw AccountCredentialVaultError.invalidData
+        }
+        return payload
+    }
+
+    func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws {
+        let data = try JSONEncoder().encode(credentials)
+        let query = baseQuery(accountID: accountID)
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw AccountCredentialVaultError.keychain(updateStatus)
+        }
+
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw AccountCredentialVaultError.keychain(addStatus)
+        }
+    }
+
+    func deleteCredentials(accountID: String) throws {
+        let status = SecItemDelete(baseQuery(accountID: accountID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw AccountCredentialVaultError.keychain(status)
+        }
+    }
+
+    private func baseQuery(accountID: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountID
+        ]
+    }
+}
+
+struct ImportedAccountCredential: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let emailAddress: String
+    let password: String
+    let clientID: String
+    let refreshToken: String
+
+    var description: String {
+        "ImportedAccountCredential(emailAddress: \(emailAddress), password: <已隐藏>, clientID: \(clientID), refreshToken: <已隐藏>)"
+    }
+
+    var debugDescription: String { description }
+}
+
+enum AccountImportDisposition: String, Sendable {
+    case new
+    case existing
+    case duplicate
+    case invalid
+
+    var label: String {
+        switch self {
+        case .new: return "新增"
+        case .existing: return "已存在"
+        case .duplicate: return "文件内重复"
+        case .invalid: return "无效"
+        }
+    }
+}
+
+struct AccountImportRow: Identifiable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let lineNumber: Int
+    let emailAddress: String
+    let disposition: AccountImportDisposition
+    let reason: String
+    let credential: ImportedAccountCredential?
+
+    var id: Int { lineNumber }
+
+    var description: String {
+        "AccountImportRow(lineNumber: \(lineNumber), emailAddress: \(emailAddress), disposition: \(disposition.rawValue), reason: \(reason))"
+    }
+
+    var debugDescription: String { description }
+}
+
+struct AccountImportPreview: Sendable {
+    let rows: [AccountImportRow]
+
+    var recordCount: Int { rows.count }
+    var newCount: Int { rows.filter { $0.disposition == .new }.count }
+    var existingCount: Int { rows.filter { $0.disposition == .existing }.count }
+    var duplicateCount: Int { rows.filter { $0.disposition == .duplicate }.count }
+    var invalidCount: Int { rows.filter { $0.disposition == .invalid }.count }
+    var uniqueValidCount: Int { newCount + existingCount }
+}
+
+struct AccountImportParser {
+    static let maximumInputBytes = 2_000_000
+    static let maximumRecordCount = 2_000
+
+    static func preview(text: String, existingAccounts: [MailAccountProfile]) -> AccountImportPreview {
+        guard text.utf8.count <= maximumInputBytes else {
+            return AccountImportPreview(rows: [
+                AccountImportRow(
+                    lineNumber: 1,
+                    emailAddress: "",
+                    disposition: .invalid,
+                    reason: "文件超过 2 MB 限制",
+                    credential: nil
+                )
+            ])
+        }
+
+        let existingEmails = Set(existingAccounts.compactMap { normalizedEmail($0.emailAddress) })
+        var firstCredentialByEmail: [String: ImportedAccountCredential] = [:]
+        var rows: [AccountImportRow] = []
+        let lineTrimmingCharacters = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "\u{FEFF}"))
+
+        for (offset, rawLine) in text.components(separatedBy: .newlines).enumerated() {
+            let lineNumber = offset + 1
+            let line = rawLine.trimmingCharacters(in: lineTrimmingCharacters)
+            if line.isEmpty || line == "卡密导出" {
+                continue
+            }
+            if rows.count >= maximumRecordCount {
+                rows.append(AccountImportRow(
+                    lineNumber: lineNumber,
+                    emailAddress: "",
+                    disposition: .invalid,
+                    reason: "记录数超过 \(maximumRecordCount) 条限制",
+                    credential: nil
+                ))
+                break
+            }
+
+            let components = line.components(separatedBy: "----")
+            guard components.count >= 4 else {
+                rows.append(invalidRow(lineNumber: lineNumber, emailAddress: "", reason: "应包含邮箱、密码、Client ID、Refresh Token 四段"))
+                continue
+            }
+            let emailAddress = components[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let password = components[1]
+            let clientID = components[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            let refreshToken = components.dropFirst(3).joined(separator: "----").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            guard let normalized = normalizedEmail(emailAddress) else {
+                rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "邮箱地址格式不正确"))
+                continue
+            }
+            guard validSecret(password, maximumLength: 4_096), !password.isEmpty else {
+                rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "密码为空、过长或包含控制字符"))
+                continue
+            }
+            guard UUID(uuidString: clientID) != nil else {
+                rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "Client ID 不是有效 GUID"))
+                continue
+            }
+            guard refreshToken.count >= 40,
+                  validSecret(refreshToken, maximumLength: 16_384) else {
+                rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "Refresh Token 为空、过短、过长或包含控制字符"))
+                continue
+            }
+
+            let credential = ImportedAccountCredential(
+                emailAddress: emailAddress,
+                password: password,
+                clientID: clientID,
+                refreshToken: refreshToken
+            )
+            if let firstCredential = firstCredentialByEmail[normalized] {
+                rows.append(AccountImportRow(
+                    lineNumber: lineNumber,
+                    emailAddress: emailAddress,
+                    disposition: .duplicate,
+                    reason: firstCredential == credential
+                        ? "与文件中较早的同邮箱记录重复"
+                        : "同邮箱凭据不同；已保留较早记录",
+                    credential: credential
+                ))
+                continue
+            }
+            firstCredentialByEmail[normalized] = credential
+            rows.append(AccountImportRow(
+                lineNumber: lineNumber,
+                emailAddress: emailAddress,
+                disposition: existingEmails.contains(normalized) ? .existing : .new,
+                reason: existingEmails.contains(normalized) ? "本机已有同邮箱账号" : "可导入",
+                credential: credential
+            ))
+        }
+        return AccountImportPreview(rows: rows)
+    }
+
+    private static func invalidRow(lineNumber: Int, emailAddress: String, reason: String) -> AccountImportRow {
+        AccountImportRow(
+            lineNumber: lineNumber,
+            emailAddress: emailAddress,
+            disposition: .invalid,
+            reason: reason,
+            credential: nil
+        )
+    }
+
+    static func normalizedEmail(_ value: String) -> String? {
+        let email = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard email.count <= 254,
+              email.range(of: #"^[^@\s]{1,64}@[^@\s]{1,189}$"#, options: .regularExpression) != nil,
+              !email.contains("\0") else {
+            return nil
+        }
+        return email
+    }
+
+    private static func validSecret(_ value: String, maximumLength: Int) -> Bool {
+        value.count <= maximumLength
+            && !value.contains("\n")
+            && !value.contains("\r")
+            && !value.contains("\0")
+    }
+}
+
+struct AccountImportMergeResult: Sendable {
+    let accounts: [MailAccountProfile]
+    let addedCount: Int
+    let updatedCount: Int
+    let skippedExistingCount: Int
+    let skippedDuplicateCount: Int
+    let invalidCount: Int
+}
+
+struct AccountImportPlanner {
+    static func merge(
+        preview: AccountImportPreview,
+        into existingAccounts: [MailAccountProfile],
+        updateExisting: Bool,
+        idFactory: () -> String = { UUID().uuidString }
+    ) -> AccountImportMergeResult {
+        var accounts = existingAccounts
+        var addedCount = 0
+        var updatedCount = 0
+        var skippedExistingCount = 0
+
+        for row in preview.rows {
+            guard let credential = row.credential else {
+                continue
+            }
+            switch row.disposition {
+            case .new:
+                accounts.append(profile(credential: credential, id: idFactory()))
+                addedCount += 1
+            case .existing:
+                guard updateExisting,
+                      let normalized = AccountImportParser.normalizedEmail(credential.emailAddress),
+                      let index = accounts.firstIndex(where: {
+                          AccountImportParser.normalizedEmail($0.emailAddress) == normalized
+                      }) else {
+                    skippedExistingCount += 1
+                    continue
+                }
+                var account = accounts[index]
+                account.clientID = credential.clientID
+                account.refreshToken = credential.refreshToken
+                account.imapPassword = credential.password
+                account.imapAuthenticationMode = .oauth2
+                account.healthStatus = .unknown
+                account.lastCheckedAt = nil
+                account.lastErrorSummary = ""
+                account.lastMessageCount = nil
+                accounts[index] = account
+                updatedCount += 1
+            case .duplicate, .invalid:
+                continue
+            }
+        }
+
+        return AccountImportMergeResult(
+            accounts: accounts,
+            addedCount: addedCount,
+            updatedCount: updatedCount,
+            skippedExistingCount: skippedExistingCount,
+            skippedDuplicateCount: preview.duplicateCount,
+            invalidCount: preview.invalidCount
+        )
+    }
+
+    private static func profile(credential: ImportedAccountCredential, id: String) -> MailAccountProfile {
+        MailAccountProfile(
+            id: id,
+            name: credential.emailAddress,
+            readPreference: .automatic,
+            readMode: .graph,
+            clientID: credential.clientID,
+            tenant: "common",
+            scope: defaultScope,
+            clientSecret: "",
+            refreshToken: credential.refreshToken,
+            emailAddress: credential.emailAddress,
+            imapAuthenticationMode: .oauth2,
+            imapPassword: credential.password,
+            imapServer: defaultIMAPServer,
+            imapPort: defaultIMAPPort
+        )
+    }
+}
+
+struct AccountCredentialExporter {
+    static func exportableAccounts(from accounts: [MailAccountProfile]) -> [MailAccountProfile] {
+        accounts.filter { credentialLine(account: $0) != nil }
+    }
+
+    static func text(accounts: [MailAccountProfile]) -> String {
+        let lines = accounts.compactMap(credentialLine)
+        return (["卡密导出", ""] + lines + [""]).joined(separator: "\n")
+    }
+
+    @discardableResult
+    static func write(accounts: [MailAccountProfile], to url: URL) throws -> Int {
+        let exportableAccounts = exportableAccounts(from: accounts)
+        guard !exportableAccounts.isEmpty else {
+            throw MailReaderError.config("所选账号没有可导出的完整四段凭据")
+        }
+        let fileManager = FileManager.default
+        let temporaryURL = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: temporaryURL) }
+        guard fileManager.createFile(
+            atPath: temporaryURL.path,
+            contents: nil,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw MailReaderError.config("无法创建安全导出临时文件")
+        }
+        let handle = try FileHandle(forWritingTo: temporaryURL)
+        do {
+            try handle.write(contentsOf: Data(text(accounts: exportableAccounts).utf8))
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        if fileManager.fileExists(atPath: url.path) {
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            _ = try fileManager.replaceItemAt(url, withItemAt: temporaryURL)
+        } else {
+            try fileManager.moveItem(at: temporaryURL, to: url)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return exportableAccounts.count
+    }
+
+    private static func credentialLine(account: MailAccountProfile) -> String? {
+        guard AccountImportParser.normalizedEmail(account.emailAddress) != nil,
+              !account.imapPassword.isEmpty,
+              !account.imapPassword.contains("----"),
+              UUID(uuidString: account.clientID) != nil,
+              account.refreshToken.count >= 40,
+              ![account.emailAddress, account.imapPassword, account.clientID, account.refreshToken].contains(where: {
+                  $0.contains("\n") || $0.contains("\r") || $0.contains("\0")
+              }) else {
+            return nil
+        }
+        return [account.emailAddress, account.imapPassword, account.clientID, account.refreshToken]
+            .joined(separator: "----")
+    }
+}
+
+struct AccountBatchExecutionResult<Value: Sendable>: Sendable {
+    let accountID: String
+    let value: Value?
+    let errorSummary: String?
+    let failureStatus: AccountHealthStatus?
+
+    var succeeded: Bool { value != nil && errorSummary == nil }
+}
+
+private struct IndexedAccountBatchResult<Value: Sendable>: Sendable {
+    let index: Int
+    let result: AccountBatchExecutionResult<Value>
+}
+
+struct AccountBatchRunner {
+    static func run<Value: Sendable>(
+        accounts: [MailAccountProfile],
+        maximumConcurrent: Int = 3,
+        onCompletion: @escaping @Sendable (String) -> Void = { _ in },
+        operation: @escaping @Sendable (MailAccountProfile) async throws -> Value
+    ) async -> [AccountBatchExecutionResult<Value>] {
+        guard !accounts.isEmpty else { return [] }
+        let concurrency = min(max(1, maximumConcurrent), accounts.count)
+
+        return await withTaskGroup(
+            of: IndexedAccountBatchResult<Value>.self,
+            returning: [AccountBatchExecutionResult<Value>].self
+        ) { group in
+            var nextIndex = 0
+            var ordered = Array<AccountBatchExecutionResult<Value>?>(repeating: nil, count: accounts.count)
+
+            func addTask(index: Int) {
+                let account = accounts[index]
+                group.addTask {
+                    let result: IndexedAccountBatchResult<Value>
+                    do {
+                        try Task.checkCancellation()
+                        let value = try await operation(account)
+                        result = IndexedAccountBatchResult(
+                            index: index,
+                            result: AccountBatchExecutionResult(
+                                accountID: account.id,
+                                value: value,
+                                errorSummary: nil,
+                                failureStatus: nil
+                            )
+                        )
+                    } catch {
+                        result = IndexedAccountBatchResult(
+                            index: index,
+                            result: AccountBatchExecutionResult(
+                                accountID: account.id,
+                                value: nil,
+                                errorSummary: AccountErrorSanitizer.summary(error: error, account: account),
+                                failureStatus: AccountHealthClassifier.status(for: error)
+                            )
+                        )
+                    }
+                    onCompletion(account.id)
+                    return result
+                }
+            }
+
+            for _ in 0..<concurrency {
+                addTask(index: nextIndex)
+                nextIndex += 1
+            }
+            while let completed = await group.next() {
+                ordered[completed.index] = completed.result
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if nextIndex < accounts.count {
+                    addTask(index: nextIndex)
+                    nextIndex += 1
+                }
+            }
+            return ordered.compactMap { $0 }
+        }
+    }
+}
+
+struct AccountErrorSanitizer {
+    static func summary(error: Error, account: MailAccountProfile) -> String {
+        if error is CancellationError {
+            return "任务已取消"
+        }
+        var value = error.localizedDescription
+        let secrets = [account.refreshToken, account.imapPassword, account.clientSecret]
+            .filter { $0.count >= 4 }
+            .sorted { $0.count > $1.count }
+        for secret in secrets {
+            value = value.replacingOccurrences(of: secret, with: "<已隐藏>")
+        }
+        value = value.replacingOccurrences(
+            of: #"(?i)(refresh[_ -]?token|password|client[_ -]?secret)\s*[:=]\s*[^\s,;]+"#,
+            with: "$1=<已隐藏>",
+            options: .regularExpression
+        )
+        value = value
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty {
+            return "未知错误"
+        }
+        return String(value.prefix(240))
+    }
+}
+
+struct AccountHealthClassifier {
+    static func status(for error: Error) -> AccountHealthStatus {
+        if error is CancellationError {
+            return .unknown
+        }
+        guard let mailError = error as? MailReaderError else {
+            return .failed
+        }
+        switch mailError {
+        case .config:
+            return .invalid
+        case .authentication:
+            return .expired
+        case .modeUnavailable:
+            return .permissionMismatch
+        case .api:
+            return .failed
+        }
+    }
+}
+
+struct HTTPRetryPolicy {
+    static let maximumRetryCount = 2
+
+    static func delay(
+        statusCode: Int,
+        retryAfter: String?,
+        attempt: Int,
+        now: Date = Date()
+    ) -> TimeInterval? {
+        guard statusCode == 429, attempt < maximumRetryCount else {
+            return nil
+        }
+        if let retryAfter,
+           let seconds = TimeInterval(retryAfter.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return min(max(seconds, 0), 60)
+        }
+        if let retryAfter {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+            if let date = formatter.date(from: retryAfter) {
+                return min(max(date.timeIntervalSince(now), 0), 60)
+            }
+        }
+        return min(pow(2, Double(attempt)), 8)
+    }
+}
+
+struct AccountFetchOptions: Sendable {
+    let folder: String
+    let top: Int
+    let pages: Int
+    let unreadOnly: Bool
+    let includeBody: Bool
+    let allowRemoteImages: Bool
+
+    static let validation = AccountFetchOptions(
+        folder: "inbox",
+        top: 1,
+        pages: 1,
+        unreadOnly: false,
+        includeBody: false,
+        allowRemoteImages: false
+    )
+}
+
+struct AccountFetchOutcome: Sendable {
+    let messages: [MailMessage]
+    let readMode: MailReadMode
+    let refreshToken: String
+    let timingDetail: String
+}
+
+enum AccountBatchPurpose: String, Sendable {
+    case validation
+    case fetch
+
+    var label: String {
+        switch self {
+        case .validation: return "批量验证"
+        case .fetch: return "批量取件"
+        }
+    }
+}
+
+struct AccountBatchStateReduction: Sendable {
+    let accounts: [MailAccountProfile]
+    let fetchedMessagesByAccountID: [String: [MailMessage]]
+    let successCount: Int
+    let failureCount: Int
+}
+
+struct AccountBatchStateReducer {
+    static func apply(
+        accounts inputAccounts: [MailAccountProfile],
+        results: [AccountBatchExecutionResult<AccountFetchOutcome>],
+        purpose: AccountBatchPurpose,
+        checkedAt: Date
+    ) -> AccountBatchStateReduction {
+        var accounts = inputAccounts
+        var fetchedMessagesByAccountID: [String: [MailMessage]] = [:]
+        var successCount = 0
+        var failureCount = 0
+        let processedIDs = Set(results.map(\.accountID))
+
+        for result in results {
+            guard let index = accounts.firstIndex(where: { $0.id == result.accountID }) else {
+                continue
+            }
+            accounts[index].lastCheckedAt = checkedAt
+            if let outcome = result.value {
+                successCount += 1
+                accounts[index].healthStatus = .healthy
+                accounts[index].lastErrorSummary = ""
+                accounts[index].readMode = outcome.readMode
+                accounts[index].refreshToken = outcome.refreshToken
+                if purpose == .fetch {
+                    accounts[index].lastMessageCount = outcome.messages.count
+                    fetchedMessagesByAccountID[result.accountID] = outcome.messages
+                }
+            } else {
+                failureCount += 1
+                accounts[index].healthStatus = result.failureStatus ?? .failed
+                accounts[index].lastErrorSummary = result.errorSummary ?? "未知错误"
+            }
+        }
+
+        for index in accounts.indices
+        where accounts[index].healthStatus == .checking && !processedIDs.contains(accounts[index].id) {
+            accounts[index].healthStatus = .unknown
+        }
+        return AccountBatchStateReduction(
+            accounts: accounts,
+            fetchedMessagesByAccountID: fetchedMessagesByAccountID,
+            successCount: successCount,
+            failureCount: failureCount
+        )
+    }
+}
+
+struct AccountMailService {
+    static func fetch(
+        account: MailAccountProfile,
+        options: AccountFetchOptions,
+        cacheFile: URL
+    ) async throws -> AccountFetchOutcome {
+        switch account.readPreference {
+        case .graph:
+            return try await fetchGraph(account: account, options: options, cacheFile: cacheFile)
+        case .imap:
+            return try await fetchIMAP(account: account, options: options, cacheFile: cacheFile)
+        case .automatic:
+            let initialMode = AutomaticReadPolicy.initialMode(
+                authenticationMode: account.imapAuthenticationMode,
+                lastSuccessfulMode: account.readMode,
+                hasIMAPEmail: AccountImportParser.normalizedEmail(account.emailAddress) != nil
+            )
+            do {
+                return try await fetch(
+                    mode: initialMode,
+                    account: account,
+                    options: options,
+                    cacheFile: cacheFile
+                )
+            } catch let error as MailReaderError where AutomaticReadPolicy.shouldFallback(after: error) {
+                let fallbackMode: MailReadMode = initialMode == .graph ? .imap : .graph
+                return try await fetch(
+                    mode: fallbackMode,
+                    account: account,
+                    options: options,
+                    cacheFile: cacheFile
+                )
+            }
+        }
+    }
+
+    private static func fetch(
+        mode: MailReadMode,
+        account: MailAccountProfile,
+        options: AccountFetchOptions,
+        cacheFile: URL
+    ) async throws -> AccountFetchOutcome {
+        switch mode {
+        case .graph:
+            return try await fetchGraph(account: account, options: options, cacheFile: cacheFile)
+        case .imap:
+            return try await fetchIMAP(account: account, options: options, cacheFile: cacheFile)
+        }
+    }
+
+    private static func fetchGraph(
+        account: MailAccountProfile,
+        options: AccountFetchOptions,
+        cacheFile: URL
+    ) async throws -> AccountFetchOutcome {
+        let config = try graphConfig(account: account, cacheFile: cacheFile, scope: normalizedGraphScope(account.scope))
+        let token = try await GraphClient.exchangeRefreshToken(config)
+        let rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? config.refreshToken
+        let messages = try await GraphClient.listMessages(
+            accessToken: token.accessToken,
+            folder: try normalizedGraphFolder(options.folder),
+            top: options.top,
+            pages: options.pages,
+            includeBody: options.includeBody,
+            unreadOnly: options.unreadOnly,
+            allowRemoteImages: options.allowRemoteImages
+        )
+        return AccountFetchOutcome(
+            messages: messages,
+            readMode: .graph,
+            refreshToken: rotatedRefreshToken,
+            timingDetail: "Graph"
+        )
+    }
+
+    private static func fetchIMAP(
+        account: MailAccountProfile,
+        options: AccountFetchOptions,
+        cacheFile: URL
+    ) async throws -> AccountFetchOutcome {
+        guard let emailAddress = AccountImportParser.normalizedEmail(account.emailAddress) else {
+            throw MailReaderError.config("邮箱地址格式不正确")
+        }
+        let server = account.imapServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultIMAPServer
+            : account.imapServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...65_535).contains(account.imapPort),
+              server.count <= 253,
+              server.range(of: #"^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$"#, options: .regularExpression) != nil else {
+            throw MailReaderError.config("IMAP 服务器或端口不合法")
+        }
+
+        let authentication: IMAPAuthentication
+        var rotatedRefreshToken = account.refreshToken
+        switch account.imapAuthenticationMode {
+        case .oauth2:
+            let oauthConfig = try graphConfig(account: account, cacheFile: cacheFile, scope: defaultIMAPScope)
+            let token = try await GraphClient.exchangeRefreshToken(oauthConfig)
+            rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? oauthConfig.refreshToken
+            authentication = .oauth2(accessToken: token.accessToken)
+        case .password:
+            guard MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: server) else {
+                throw MailReaderError.modeUnavailable("Microsoft 邮箱不支持 IMAP 账号密码登录，请使用 OAuth2")
+            }
+            guard !account.imapPassword.isEmpty else {
+                throw MailReaderError.config("缺少 IMAP 密码")
+            }
+            authentication = .password(account.imapPassword)
+        }
+
+        let mailbox = normalizedIMAPMailbox(options.folder)
+        guard validCommandValue(mailbox, maximumLength: 1_024) else {
+            throw MailReaderError.config("IMAP 邮件文件夹名称不合法")
+        }
+        let config = IMAPConfig(
+            emailAddress: emailAddress,
+            authentication: authentication,
+            server: server,
+            port: account.imapPort,
+            mailbox: mailbox,
+            unreadOnly: options.unreadOnly,
+            includeBody: options.includeBody,
+            allowRemoteImages: options.allowRemoteImages
+        )
+        let result = try await IMAPClient.listMessages(config: config, top: options.top, pages: options.pages)
+        return AccountFetchOutcome(
+            messages: result.messages,
+            readMode: .imap,
+            refreshToken: rotatedRefreshToken,
+            timingDetail: result.reusedSession ? "IMAP · 已复用登录" : "IMAP · 首次连接"
+        )
+    }
+
+    private static func graphConfig(
+        account: MailAccountProfile,
+        cacheFile: URL,
+        scope: String
+    ) throws -> MailConfig {
+        guard UUID(uuidString: account.clientID.trimmingCharacters(in: .whitespacesAndNewlines)) != nil else {
+            throw MailReaderError.config("Client ID 不是有效 GUID")
+        }
+        let refreshToken = account.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard refreshToken.count >= 40 else {
+            throw MailReaderError.config("缺少有效 Refresh Token")
+        }
+        let tenant = account.tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "common"
+            : account.tenant.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tenantPattern = #"^[A-Za-z0-9][A-Za-z0-9.-]{1,250}[A-Za-z0-9]$"#
+        guard ["common", "organizations", "consumers"].contains(tenant)
+            || tenant.range(of: tenantPattern, options: .regularExpression) != nil else {
+            throw MailReaderError.config("Tenant 不合法")
+        }
+        guard scope.count <= 1_024, validCommandValue(scope, maximumLength: 1_024) else {
+            throw MailReaderError.config("Scope 不合法")
+        }
+        return MailConfig(
+            clientID: account.clientID.trimmingCharacters(in: .whitespacesAndNewlines),
+            refreshToken: refreshToken,
+            tenant: tenant,
+            scope: scope,
+            clientSecret: account.clientSecret.isEmpty ? nil : account.clientSecret,
+            cacheFile: cacheFile
+        )
+    }
+
+    private static func normalizedGraphScope(_ value: String) -> String {
+        let scope = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return scope.hasPrefix("https://graph.microsoft.com/") ? scope : defaultScope
+    }
+
+    private static func normalizedGraphFolder(_ value: String) throws -> String {
+        let folder = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard validCommandValue(folder, maximumLength: 1_024) else {
+            throw MailReaderError.config("Graph 邮件文件夹名称不合法")
+        }
+        return folder.isEmpty || folder.lowercased() == "inbox" ? "inbox" : folder
+    }
+
+    private static func normalizedIMAPMailbox(_ value: String) -> String {
+        let folder = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return folder.isEmpty || folder.lowercased() == "inbox" ? "INBOX" : folder
+    }
+
+    private static func validCommandValue(_ value: String, maximumLength: Int) -> Bool {
+        value.count <= maximumLength
+            && !value.contains("\n")
+            && !value.contains("\r")
+            && !value.contains("\0")
+    }
+}
+
 final class ConfigStore {
     let appSupportDirectory: URL
     let envFile: URL
     let cacheFile: URL
     let accountsFile: URL
+    private let credentialVault: any AccountCredentialVault
 
-    init() throws {
-        let base = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        appSupportDirectory = base.appendingPathComponent(appName, isDirectory: true)
+    init(
+        appSupportDirectory overrideDirectory: URL? = nil,
+        credentialVault: (any AccountCredentialVault)? = nil
+    ) throws {
+        if let overrideDirectory {
+            appSupportDirectory = overrideDirectory
+        } else {
+            let base = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            appSupportDirectory = base.appendingPathComponent(appName, isDirectory: true)
+        }
         envFile = appSupportDirectory.appendingPathComponent(".env")
         cacheFile = appSupportDirectory.appendingPathComponent(".ms-mail-token-cache.json")
         accountsFile = appSupportDirectory.appendingPathComponent(".mail-accounts.json")
+        self.credentialVault = credentialVault ?? KeychainAccountCredentialVault()
     }
 
     func ensureFiles() throws {
@@ -634,13 +1627,13 @@ final class ConfigStore {
         return values
     }
 
-    func saveEnv(clientID: String, tenant: String, scope: String, clientSecret: String?, refreshToken: String?) throws {
+    func saveLegacyMetadata(clientID: String, tenant: String, scope: String) throws {
         let lines = [
             "MS_CLIENT_ID=\(clientID)",
             "MS_TENANT=\(tenant)",
             "MS_SCOPE=\(scope)",
-            "MS_REFRESH_TOKEN=\(refreshToken ?? "")",
-            "MS_CLIENT_SECRET=\(clientSecret ?? "")",
+            "MS_REFRESH_TOKEN=",
+            "MS_CLIENT_SECRET=",
             ""
         ]
         try lines.joined(separator: "\n").write(to: envFile, atomically: true, encoding: .utf8)
@@ -650,18 +1643,120 @@ final class ConfigStore {
     func loadAccountState() throws -> MailAccountStorePayload {
         if FileManager.default.fileExists(atPath: accountsFile.path) {
             let data = try Data(contentsOf: accountsFile)
-            return try JSONDecoder().decode(MailAccountStorePayload.self, from: data)
+            var payload = try JSONDecoder().decode(MailAccountStorePayload.self, from: data)
+            try validateAccountMetadata(payload)
+            var migratedLegacySecrets = false
+            for index in payload.accounts.indices {
+                let account = payload.accounts[index]
+                let inlineCredentials = AccountCredentialPayload(account: account)
+                let storedCredentials = try credentialVault.loadCredentials(accountID: account.id) ?? .empty
+                let credentials = storedCredentials.mergingNonEmpty(inlineCredentials)
+                if !inlineCredentials.isEmpty {
+                    try saveCredentials(credentials, accountID: account.id)
+                    migratedLegacySecrets = true
+                }
+                payload.accounts[index] = credentials.applying(to: account)
+            }
+            if migratedLegacySecrets {
+                try writeAccountMetadata(payload)
+            }
+            if migratedLegacySecrets || legacyCredentialFilesNeedRetirement() {
+                try retireLegacyCredentialFiles(using: payload.accounts.first)
+            }
+            return payload
         }
-        return try legacyAccountState()
+        let payload = try legacyAccountState()
+        if !payload.accounts.isEmpty {
+            try saveAccountState(payload)
+            try retireLegacyCredentialFiles(using: payload.accounts.first)
+        }
+        return payload
     }
 
     func saveAccountState(_ payload: MailAccountStorePayload) throws {
+        try validateAccountMetadata(payload)
         try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
+        let previousFileData = try? Data(contentsOf: accountsFile)
+        let previousPayload = previousFileData.flatMap {
+            try? JSONDecoder().decode(MailAccountStorePayload.self, from: $0)
+        }
+        let previousIDs = Set(previousPayload?.accounts.map(\.id) ?? [])
+        let nextIDs = Set(payload.accounts.map(\.id))
+        let allIDs = previousIDs.union(nextIDs)
+        var credentialSnapshot: [String: AccountCredentialPayload?] = [:]
+        for id in allIDs {
+            credentialSnapshot[id] = try credentialVault.loadCredentials(accountID: id)
+        }
+
+        do {
+            for account in payload.accounts {
+                try saveCredentials(AccountCredentialPayload(account: account), accountID: account.id)
+            }
+            try writeAccountMetadata(payload)
+            for removedID in previousIDs.subtracting(nextIDs) {
+                try credentialVault.deleteCredentials(accountID: removedID)
+            }
+        } catch {
+            for (id, credentials) in credentialSnapshot {
+                if let credentials {
+                    try? credentialVault.saveCredentials(credentials, accountID: id)
+                } else {
+                    try? credentialVault.deleteCredentials(accountID: id)
+                }
+            }
+            if let previousFileData {
+                try? previousFileData.write(to: accountsFile, options: .atomic)
+                try? setPrivatePermissions(accountsFile)
+            } else {
+                try? FileManager.default.removeItem(at: accountsFile)
+            }
+            throw error
+        }
+    }
+
+    func removeLegacyCredentialFiles() throws {
+        let state = try? loadMetadataOnly()
+        try retireLegacyCredentialFiles(using: state?.accounts.first)
+    }
+
+    private func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws {
+        if credentials.isEmpty {
+            try credentialVault.deleteCredentials(accountID: accountID)
+        } else {
+            try credentialVault.saveCredentials(credentials, accountID: accountID)
+        }
+    }
+
+    private func writeAccountMetadata(_ payload: MailAccountStorePayload) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(payload)
         try data.write(to: accountsFile, options: .atomic)
         try setPrivatePermissions(accountsFile)
+    }
+
+    private func loadMetadataOnly() throws -> MailAccountStorePayload {
+        let data = try Data(contentsOf: accountsFile)
+        let payload = try JSONDecoder().decode(MailAccountStorePayload.self, from: data)
+        try validateAccountMetadata(payload)
+        return payload
+    }
+
+    private func validateAccountMetadata(_ payload: MailAccountStorePayload) throws {
+        guard payload.accounts.count <= AccountImportParser.maximumRecordCount else {
+            throw MailReaderError.config("本机账号记录超过 \(AccountImportParser.maximumRecordCount) 条限制")
+        }
+        var seenIDs: Set<String> = []
+        for account in payload.accounts {
+            guard !account.id.isEmpty,
+                  account.id.count <= 256,
+                  !account.id.contains("\n"),
+                  !account.id.contains("\r"),
+                  !account.id.contains("\0"),
+                  seenIDs.insert(account.id).inserted else {
+                throw MailReaderError.config("本机账号记录包含无效或重复的账号 ID")
+            }
+        }
     }
 
     func readCachedRefreshToken() -> String? {
@@ -674,14 +1769,41 @@ final class ConfigStore {
         return token
     }
 
-    func writeCachedRefreshToken(_ token: String) throws {
-        let payload: [String: String] = [
-            "refresh_token": token,
-            "note": "Sensitive token cache. Do not commit or share this file."
-        ]
-        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: cacheFile, options: .atomic)
-        try setPrivatePermissions(cacheFile)
+    private func retireLegacyCredentialFiles(using account: MailAccountProfile?) throws {
+        if FileManager.default.fileExists(atPath: envFile.path) {
+            try saveLegacyMetadata(
+                clientID: account?.clientID ?? defaultClientID,
+                tenant: account?.tenant ?? "common",
+                scope: account?.scope ?? defaultScope
+            )
+        }
+        if FileManager.default.fileExists(atPath: cacheFile.path) {
+            try FileManager.default.removeItem(at: cacheFile)
+        }
+    }
+
+    private func legacyCredentialFilesNeedRetirement() -> Bool {
+        if FileManager.default.fileExists(atPath: cacheFile.path) {
+            return true
+        }
+        guard let text = try? String(contentsOf: envFile, encoding: .utf8) else {
+            return false
+        }
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("MS_CLIENT_SECRET=") {
+                if !String(line.dropFirst("MS_CLIENT_SECRET=".count)).isEmpty {
+                    return true
+                }
+            }
+            if line.hasPrefix("MS_REFRESH_TOKEN=") {
+                let value = String(line.dropFirst("MS_REFRESH_TOKEN=".count))
+                if !value.isEmpty && value != placeholderRefreshToken {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func legacyAccountState() throws -> MailAccountStorePayload {
@@ -938,14 +2060,26 @@ struct GraphClient {
     }
 
     private static func requestData(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw MailReaderError.api("网络响应不是 HTTP")
-        }
-        guard (200..<300).contains(http.statusCode) else {
+        var attempt = 0
+        while true {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw MailReaderError.api("网络响应不是 HTTP")
+            }
+            if (200..<300).contains(http.statusCode) {
+                return data
+            }
+            if let delay = HTTPRetryPolicy.delay(
+                statusCode: http.statusCode,
+                retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
+                attempt: attempt
+            ) {
+                attempt += 1
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                continue
+            }
             throw parseAPIError(data, statusCode: http.statusCode)
         }
-        return data
     }
 
     private static func formResponse(
@@ -1875,6 +3009,7 @@ private extension CFStringEncoding {
 final class MailViewModel: ObservableObject {
     @Published var accounts: [MailAccountProfile] = []
     @Published var selectedAccountID = ""
+    @Published var managedAccountSelection: Set<String> = []
     @Published var accountName = ""
     @Published var readPreference: MailReadPreference = .automatic
     @Published var readMode: MailReadMode = .graph
@@ -1900,17 +3035,23 @@ final class MailViewModel: ObservableObject {
     @Published var allowRemoteImages = false
 
     @Published var messages: [MailMessage] = []
+    @Published private(set) var messagesByAccountID: [String: [MailMessage]] = [:]
     @Published var selectedMessageID: MailMessage.ID?
     @Published private var locallyViewedMessageIDs: Set<MailMessage.ID> = []
     @Published var isBusy = false
     @Published var statusText = ""
     @Published var errorMessage: String?
     @Published var microsoftSignInPrompt: MicrosoftSignInPrompt?
+    @Published private(set) var isAccountBatchRunning = false
+    @Published private(set) var accountBatchCompleted = 0
+    @Published private(set) var accountBatchTotal = 0
+    @Published private(set) var accountBatchPurpose: AccountBatchPurpose?
 
     let store: ConfigStore
     private var graphAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private var microsoftSignInTask: Task<Void, Never>?
+    private var accountBatchTask: Task<Void, Never>?
     private var microsoftSignInID: UUID?
     private var isAutomaticRefreshActive = false
     private var isAutomaticRefreshBlocked = false
@@ -1985,6 +3126,7 @@ final class MailViewModel: ObservableObject {
                 accounts.contains { $0.id == id } ? id : nil
             } ?? accounts[0].id
             selectedAccountID = preferredID
+            managedAccountSelection = [preferredID]
             if let account = accounts.first(where: { $0.id == preferredID }) {
                 applyAccount(account)
             }
@@ -1999,8 +3141,9 @@ final class MailViewModel: ObservableObject {
             return
         }
         cancelMicrosoftSignIn()
+        selectedAccountID = id
         applyAccount(account)
-        messages = []
+        messages = messagesByAccountID[id] ?? []
         selectedMessageID = nil
         locallyViewedMessageIDs = []
         graphAccessTokenCache = nil
@@ -2027,6 +3170,10 @@ final class MailViewModel: ObservableObject {
     }
 
     func addAccount() {
+        guard !isAccountBatchRunning else {
+            errorMessage = "批量任务运行时不能新增账号"
+            return
+        }
         cancelMicrosoftSignIn()
         let selectedTemplate = selectedAccount.flatMap { UUID(uuidString: $0.clientID) == nil ? nil : $0 }
         let account = blankAccount(
@@ -2035,6 +3182,7 @@ final class MailViewModel: ObservableObject {
         )
         accounts.append(account)
         selectedAccountID = account.id
+        managedAccountSelection = [account.id]
         applyAccount(account)
         messages = []
         selectedMessageID = nil
@@ -2051,6 +3199,10 @@ final class MailViewModel: ObservableObject {
     }
 
     func renameSelectedAccount(to newName: String) {
+        guard !isAccountBatchRunning else {
+            errorMessage = "批量任务运行时不能重命名账号"
+            return
+        }
         guard let cleanName = AccountNamePolicy.normalized(newName) else {
             errorMessage = "账号名称不能为空，且不能超过 \(AccountNamePolicy.maximumLength) 个字符"
             return
@@ -2076,34 +3228,283 @@ final class MailViewModel: ObservableObject {
     }
 
     func removeSelectedAccount() {
-        guard accounts.count > 1,
-              let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+        guard accounts.count > 1 else {
             return
         }
-        cancelMicrosoftSignIn()
-        accounts.remove(at: index)
-        let nextIndex = min(index, accounts.count - 1)
-        let nextAccount = accounts[nextIndex]
-        selectedAccountID = nextAccount.id
-        applyAccount(nextAccount)
-        messages = []
-        selectedMessageID = nil
-        locallyViewedMessageIDs = []
-        graphAccessTokenCache = nil
-        imapAccessTokenCache = nil
-        isAutomaticRefreshBlocked = false
         do {
-            try persistAccountState()
-            if accountLooksUsable(nextAccount) {
-                try syncLegacyConfig(nextAccount)
-            }
-            statusText = "已删除账号，当前账号: \(nextAccount.displayName)"
+            try deleteManagedAccounts(ids: Set([selectedAccountID]))
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
+    func importPreview(text: String) -> AccountImportPreview {
+        AccountImportParser.preview(text: text, existingAccounts: accounts)
+    }
+
+    @discardableResult
+    func commitAccountImport(
+        preview: AccountImportPreview,
+        updateExisting: Bool
+    ) throws -> AccountImportMergeResult {
+        guard !isAccountBatchRunning else {
+            throw MailReaderError.config("批量任务运行时不能导入账号")
+        }
+        let previousAccounts = accounts
+        let previousSelectedAccountID = selectedAccountID
+        let previousSelection = managedAccountSelection
+        let previousIDs = Set(accounts.map(\.id))
+        let result = AccountImportPlanner.merge(
+            preview: preview,
+            into: accounts,
+            updateExisting: updateExisting
+        )
+        guard result.addedCount > 0 || result.updatedCount > 0 else {
+            statusText = "没有可导入的账号"
+            return result
+        }
+
+        accounts = result.accounts
+        let importedIDs = Set(accounts.compactMap { account in
+            if !previousIDs.contains(account.id) {
+                return account.id
+            }
+            guard updateExisting,
+                  let normalized = AccountImportParser.normalizedEmail(account.emailAddress),
+                  preview.rows.contains(where: {
+                      $0.disposition == .existing
+                          && AccountImportParser.normalizedEmail($0.emailAddress) == normalized
+                  }) else {
+                return nil
+            }
+            return account.id
+        })
+        managedAccountSelection = importedIDs
+        if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
+            applyAccount(selected)
+        }
+        do {
+            try persistAccountState()
+            errorMessage = nil
+            statusText = "导入完成：新增 \(result.addedCount)，更新 \(result.updatedCount)，跳过已有 \(result.skippedExistingCount)，重复 \(result.skippedDuplicateCount)，无效 \(result.invalidCount)"
+            return result
+        } catch {
+            accounts = previousAccounts
+            selectedAccountID = previousSelectedAccountID
+            managedAccountSelection = previousSelection
+            if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
+                applyAccount(selected)
+            }
+            throw error
+        }
+    }
+
+    func deleteManagedAccounts(ids: Set<String>) throws {
+        guard !isAccountBatchRunning else {
+            throw MailReaderError.config("批量任务运行时不能删除账号")
+        }
+        guard !ids.isEmpty else { return }
+        let previousAccounts = accounts
+        let previousSelectedAccountID = selectedAccountID
+        let previousSelection = managedAccountSelection
+        let previousMessagesByAccountID = messagesByAccountID
+        cancelMicrosoftSignIn()
+
+        accounts.removeAll { ids.contains($0.id) }
+        for id in ids {
+            messagesByAccountID.removeValue(forKey: id)
+        }
+        if accounts.isEmpty {
+            accounts = [blankAccount(name: "默认账号")]
+        }
+        if !accounts.contains(where: { $0.id == selectedAccountID }) {
+            selectedAccountID = accounts[0].id
+        }
+        managedAccountSelection.subtract(ids)
+        if managedAccountSelection.isEmpty {
+            managedAccountSelection = [selectedAccountID]
+        }
+        if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
+            applyAccount(selected)
+            messages = messagesByAccountID[selected.id] ?? []
+        }
+        selectedMessageID = nil
+        locallyViewedMessageIDs = []
+        graphAccessTokenCache = nil
+        imapAccessTokenCache = nil
+        isAutomaticRefreshBlocked = false
+
+        do {
+            try persistAccountState()
+            errorMessage = nil
+            statusText = "已删除 \(ids.count) 条本机账号记录；不会删除服务器邮件或 Microsoft 账号"
+        } catch {
+            accounts = previousAccounts
+            selectedAccountID = previousSelectedAccountID
+            managedAccountSelection = previousSelection
+            messagesByAccountID = previousMessagesByAccountID
+            if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
+                applyAccount(selected)
+                messages = messagesByAccountID[selected.id] ?? []
+            }
+            throw error
+        }
+    }
+
+    func exportManagedAccounts(ids: Set<String>) {
+        let selectedAccounts = accounts.filter { ids.contains($0.id) }
+        let exportableAccounts = AccountCredentialExporter.exportableAccounts(from: selectedAccounts)
+        guard !exportableAccounts.isEmpty else {
+            errorMessage = "所选账号缺少邮箱、兼容密码、Client ID 或 Refresh Token，无法按四段格式导出"
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.title = "导出账号凭据"
+        panel.message = "文件包含明文密码和 Refresh Token，仅保存在可信位置。"
+        panel.nameFieldStringValue = "mail-accounts.txt"
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        do {
+            let exportedCount = try AccountCredentialExporter.write(accounts: exportableAccounts, to: url)
+            errorMessage = nil
+            let skipped = selectedAccounts.count - exportableAccounts.count
+            statusText = skipped == 0
+                ? "已导出 \(exportedCount) 个账号凭据"
+                : "已导出 \(exportedCount) 个账号；另有 \(skipped) 个账号因字段不完整而跳过"
+        } catch {
+            errorMessage = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    func validateManagedAccounts(ids: Set<String>) {
+        startAccountBatch(ids: ids, purpose: .validation)
+    }
+
+    func fetchManagedAccounts(ids: Set<String>) {
+        startAccountBatch(ids: ids, purpose: .fetch)
+    }
+
+    func cancelAccountBatch() {
+        guard isAccountBatchRunning else { return }
+        accountBatchTask?.cancel()
+        statusText = "正在取消批量任务..."
+    }
+
+    private func startAccountBatch(ids: Set<String>, purpose: AccountBatchPurpose) {
+        guard !isAccountBatchRunning, !isBusy else {
+            errorMessage = "请先等待当前操作结束"
+            return
+        }
+        let targets = accounts.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else {
+            errorMessage = "请先选择至少一个账号"
+            return
+        }
+
+        let options: AccountFetchOptions
+        switch purpose {
+        case .validation:
+            options = .validation
+        case .fetch:
+            options = AccountFetchOptions(
+                folder: folder,
+                top: top,
+                pages: pages,
+                unreadOnly: unreadOnly,
+                includeBody: includeBody,
+                allowRemoteImages: allowRemoteImages
+            )
+        }
+        let cacheFile = store.cacheFile
+        for index in accounts.indices where ids.contains(accounts[index].id) {
+            accounts[index].healthStatus = .checking
+            accounts[index].lastErrorSummary = ""
+        }
+        isAccountBatchRunning = true
+        accountBatchCompleted = 0
+        accountBatchTotal = targets.count
+        accountBatchPurpose = purpose
+        errorMessage = nil
+        statusText = "\(purpose.label)已开始：0 / \(targets.count)"
+
+        accountBatchTask = Task { [weak self] in
+            guard let self else { return }
+            let results = await AccountBatchRunner.run(
+                accounts: targets,
+                maximumConcurrent: 3,
+                onCompletion: { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isAccountBatchRunning else { return }
+                        self.accountBatchCompleted = min(self.accountBatchCompleted + 1, self.accountBatchTotal)
+                        self.statusText = "\(purpose.label)进行中：\(self.accountBatchCompleted) / \(self.accountBatchTotal)"
+                    }
+                }
+            ) { account in
+                try await AccountMailService.fetch(account: account, options: options, cacheFile: cacheFile)
+            }
+            let wasCancelled = Task.isCancelled
+            self.finishAccountBatch(results: results, purpose: purpose, wasCancelled: wasCancelled)
+        }
+    }
+
+    private func finishAccountBatch(
+        results: [AccountBatchExecutionResult<AccountFetchOutcome>],
+        purpose: AccountBatchPurpose,
+        wasCancelled: Bool
+    ) {
+        let previousAccounts = accounts
+        let previousMessagesByAccountID = messagesByAccountID
+        let reduction = AccountBatchStateReducer.apply(
+            accounts: accounts,
+            results: results,
+            purpose: purpose,
+            checkedAt: Date()
+        )
+        accounts = reduction.accounts
+        for (accountID, fetchedMessages) in reduction.fetchedMessagesByAccountID {
+            messagesByAccountID[accountID] = fetchedMessages
+        }
+
+        if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
+            applyAccount(selected)
+            if purpose == .fetch, let cachedMessages = messagesByAccountID[selected.id] {
+                replaceMessages(with: cachedMessages)
+            }
+        }
+
+        do {
+            try persistAccountState()
+            accountBatchCompleted = min(results.count, accountBatchTotal)
+            if wasCancelled {
+                statusText = "\(purpose.label)已取消：完成 \(results.count) / \(accountBatchTotal)"
+            } else {
+                statusText = "\(purpose.label)完成：成功 \(reduction.successCount)，失败 \(reduction.failureCount)"
+            }
+            errorMessage = reduction.failureCount > 0 ? "部分账号失败；可在账号管理表中查看脱敏错误。" : nil
+        } catch {
+            accounts = previousAccounts
+            messagesByAccountID = previousMessagesByAccountID
+            if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
+                applyAccount(selected)
+                messages = messagesByAccountID[selected.id] ?? []
+            }
+            errorMessage = "批量结果保存失败：\(error.localizedDescription)"
+            statusText = "\(purpose.label)已完成，但本机状态保存失败"
+        }
+        isAccountBatchRunning = false
+        accountBatchPurpose = nil
+        accountBatchTask = nil
+    }
+
     func saveConfig() {
+        guard !isAccountBatchRunning else {
+            errorMessage = "请先等待批量任务结束"
+            return
+        }
         if imapAuthenticationMode == .password && passwordAuthenticationBlocked {
             useOAuth2Authentication()
         }
@@ -2140,7 +3541,7 @@ final class MailViewModel: ObservableObject {
     }
 
     func startMicrosoftSignIn() {
-        guard !isBusy else {
+        guard !isBusy, !isAccountBatchRunning else {
             return
         }
 
@@ -2584,6 +3985,9 @@ final class MailViewModel: ObservableObject {
     private func replaceMessages(with loaded: [MailMessage]) {
         let previousSelection = selectedMessageID
         messages = loaded
+        if !selectedAccountID.isEmpty {
+            messagesByAccountID[selectedAccountID] = loaded
+        }
 
         let loadedIDs = Set(loaded.map(\.id))
         locallyViewedMessageIDs.formIntersection(loadedIDs)
@@ -2627,7 +4031,7 @@ final class MailViewModel: ObservableObject {
     }
 
     private func run(_ operation: @escaping () async throws -> Void) {
-        guard !isBusy else {
+        guard !isBusy, !isAccountBatchRunning else {
             return
         }
         isBusy = true
@@ -2933,16 +4337,12 @@ final class MailViewModel: ObservableObject {
     }
 
     private func syncLegacyConfig(_ account: MailAccountProfile) throws {
-        try store.saveEnv(
+        try store.saveLegacyMetadata(
             clientID: account.clientID,
             tenant: account.tenant,
-            scope: account.scope,
-            clientSecret: optionalRuntimeCredential(account.clientSecret),
-            refreshToken: account.refreshToken
+            scope: account.scope
         )
-        if !account.refreshToken.isEmpty {
-            try store.writeCachedRefreshToken(account.refreshToken)
-        }
+        try store.removeLegacyCredentialFiles()
     }
 
     private func accountLooksUsable(_ account: MailAccountProfile) -> Bool {
@@ -3056,6 +4456,7 @@ struct SidebarView: View {
     @State private var showAdvancedConfig = false
     @State private var showReadOptions = false
     @State private var showRenameAccount = false
+    @State private var showAccountManager = false
     @State private var renameDraft = ""
 
     var body: some View {
@@ -3092,6 +4493,12 @@ struct SidebarView: View {
                                 model.addAccount()
                             } label: {
                                 Label("新增", systemImage: "plus")
+                            }
+                            .buttonStyle(.bordered)
+                            Button {
+                                showAccountManager = true
+                            } label: {
+                                Label("管理", systemImage: "person.3")
                             }
                             .buttonStyle(.bordered)
                             Button {
@@ -3285,6 +4692,10 @@ struct SidebarView: View {
         } message: {
             Text("名称仅用于本机区分账号。")
         }
+        .sheet(isPresented: $showAccountManager) {
+            AccountManagerView()
+                .environmentObject(model)
+        }
     }
 
     private func sidebarScrollView<Content: View>(
@@ -3295,6 +4706,516 @@ struct SidebarView: View {
                 content(geometry.size.height)
             }
         }
+    }
+}
+
+private enum AccountManagerStatusFilter: String, CaseIterable, Identifiable {
+    case all
+    case healthy
+    case needsAttention
+    case unchecked
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "全部状态"
+        case .healthy: return "正常"
+        case .needsAttention: return "需处理"
+        case .unchecked: return "未检查"
+        }
+    }
+
+    func matches(_ status: AccountHealthStatus) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .healthy:
+            return status == .healthy
+        case .needsAttention:
+            return [.expired, .permissionMismatch, .invalid, .failed].contains(status)
+        case .unchecked:
+            return status == .unknown || status == .checking
+        }
+    }
+}
+
+struct AccountManagerView: View {
+    @EnvironmentObject private var model: MailViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+    @State private var statusFilter: AccountManagerStatusFilter = .all
+    @State private var showImport = false
+    @State private var showDeleteConfirmation = false
+
+    private var filteredAccounts: [MailAccountProfile] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return model.accounts.filter { account in
+            let matchesSearch = query.isEmpty
+                || account.displayName.lowercased().contains(query)
+                || account.emailAddress.lowercased().contains(query)
+            return matchesSearch && statusFilter.matches(account.healthStatus)
+        }
+    }
+
+    private var selectedCount: Int {
+        model.managedAccountSelection.intersection(Set(model.accounts.map(\.id))).count
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("账号管理")
+                            .font(.title2.weight(.semibold))
+                        Text("\(model.accounts.count) 个本机账号 · 选中 \(selectedCount) 个")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        showImport = true
+                    } label: {
+                        Label("导入 TXT", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("完成") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                HStack(spacing: 10) {
+                    TextField("搜索账号名称或邮箱", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 360)
+                    Picker("状态", selection: $statusFilter) {
+                        ForEach(AccountManagerStatusFilter.allCases) { filter in
+                            Text(filter.label).tag(filter)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                    Button("选择可见") {
+                        model.managedAccountSelection.formUnion(filteredAccounts.map(\.id))
+                    }
+                    .disabled(filteredAccounts.isEmpty || model.isAccountBatchRunning)
+                    Button("取消选择") {
+                        model.managedAccountSelection.removeAll()
+                    }
+                    .disabled(model.managedAccountSelection.isEmpty || model.isAccountBatchRunning)
+                    Spacer()
+                }
+            }
+            .padding(20)
+
+            Divider()
+
+            Table(filteredAccounts, selection: $model.managedAccountSelection) {
+                TableColumn("账号") { account in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.displayName)
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                        if account.emailAddress != account.displayName, !account.emailAddress.isEmpty {
+                            Text(account.emailAddress)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .width(min: 190, ideal: 250)
+
+                TableColumn("状态") { account in
+                    AccountHealthBadge(status: account.healthStatus)
+                }
+                .width(min: 95, ideal: 110, max: 130)
+
+                TableColumn("读取") { account in
+                    Text(account.readPreference == .automatic
+                         ? "自动 · \(account.readMode.label)"
+                         : account.readPreference.label)
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 90, ideal: 110, max: 130)
+
+                TableColumn("邮件") { account in
+                    Text(account.lastMessageCount.map(String.init) ?? "—")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 55, ideal: 65, max: 75)
+
+                TableColumn("上次检查") { account in
+                    Text(account.lastCheckedAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 125, ideal: 145)
+
+                TableColumn("结果") { account in
+                    Text(account.lastErrorSummary.isEmpty ? "—" : account.lastErrorSummary)
+                        .foregroundStyle(account.lastErrorSummary.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+                        .lineLimit(2)
+                        .help(account.lastErrorSummary)
+                }
+                .width(min: 170, ideal: 260)
+            }
+            .overlay {
+                if filteredAccounts.isEmpty {
+                    ContentUnavailableView(
+                        "没有匹配的账号",
+                        systemImage: "person.crop.circle.badge.questionmark",
+                        description: Text("调整搜索词或状态筛选。")
+                    )
+                }
+            }
+
+            Divider()
+
+            VStack(spacing: 10) {
+                if model.isAccountBatchRunning {
+                    HStack(spacing: 12) {
+                        ProgressView(
+                            value: Double(model.accountBatchCompleted),
+                            total: Double(max(1, model.accountBatchTotal))
+                        )
+                        .frame(maxWidth: 280)
+                        Text("\(model.accountBatchPurpose?.label ?? "批量任务")：\(model.accountBatchCompleted) / \(model.accountBatchTotal)")
+                            .font(.callout)
+                            .monospacedDigit()
+                        Spacer()
+                        Button("取消") { model.cancelAccountBatch() }
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        if let id = model.managedAccountSelection.first {
+                            model.selectAccount(id: id)
+                            dismiss()
+                        }
+                    } label: {
+                        Label("打开所选账号", systemImage: "envelope.open")
+                    }
+                    .disabled(selectedCount != 1 || model.isAccountBatchRunning)
+
+                    Button {
+                        model.validateManagedAccounts(ids: model.managedAccountSelection)
+                    } label: {
+                        Label("批量验证", systemImage: "checkmark.shield")
+                    }
+                    .disabled(selectedCount == 0 || model.isAccountBatchRunning)
+
+                    Button {
+                        model.fetchManagedAccounts(ids: model.managedAccountSelection)
+                    } label: {
+                        Label("批量取件", systemImage: "tray.and.arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedCount == 0 || model.isAccountBatchRunning)
+
+                    Spacer()
+
+                    Button {
+                        model.exportManagedAccounts(ids: model.managedAccountSelection)
+                    } label: {
+                        Label("导出凭据…", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(selectedCount == 0 || model.isAccountBatchRunning)
+
+                    Button(role: .destructive) {
+                        showDeleteConfirmation = true
+                    } label: {
+                        Label("删除本机记录", systemImage: "trash")
+                    }
+                    .disabled(selectedCount == 0 || model.isAccountBatchRunning)
+                }
+                Text("验证与取件只读取邮件；删除仅移除本机记录，不会修改服务器邮件或 Microsoft 账号。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(16)
+        }
+        .frame(minWidth: 980, minHeight: 650)
+        .onAppear {
+            if model.managedAccountSelection.isEmpty, !model.selectedAccountID.isEmpty {
+                model.managedAccountSelection = [model.selectedAccountID]
+            }
+        }
+        .sheet(isPresented: $showImport) {
+            AccountImportView()
+                .environmentObject(model)
+        }
+        .alert("删除本机账号记录？", isPresented: $showDeleteConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("删除 \(selectedCount) 个", role: .destructive) {
+                do {
+                    try model.deleteManagedAccounts(ids: model.managedAccountSelection)
+                } catch {
+                    model.errorMessage = error.localizedDescription
+                }
+            }
+        } message: {
+            Text("会删除所选账号在本机的配置与 Keychain 凭据；不会删除服务器邮件，也不会注销 Microsoft 账号。")
+        }
+    }
+}
+
+struct AccountImportView: View {
+    @EnvironmentObject private var model: MailViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview = AccountImportPreview(rows: [])
+    @State private var sourceDescription = "尚未读取文件或剪贴板"
+    @State private var updateExisting = false
+    @State private var showFileImporter = false
+    @State private var importError: String?
+
+    private var importableCount: Int {
+        preview.newCount + (updateExisting ? preview.existingCount : 0)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("批量导入账号")
+                            .font(.title2.weight(.semibold))
+                        Text("格式：邮箱----密码----client_id----refresh_token")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("取消") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("选择 TXT 文件", systemImage: "doc.text")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        readClipboard()
+                    } label: {
+                        Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    Text(sourceDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+
+                Text("密码和 Token 不会显示在预览中；确认后存入 macOS Keychain。文件上限 2 MB、最多 2,000 条记录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(20)
+
+            HStack(spacing: 8) {
+                ImportSummaryBadge(title: "记录", value: preview.recordCount, color: .secondary)
+                ImportSummaryBadge(title: "新增", value: preview.newCount, color: .green)
+                ImportSummaryBadge(title: "已有", value: preview.existingCount, color: .blue)
+                ImportSummaryBadge(title: "重复", value: preview.duplicateCount, color: .orange)
+                ImportSummaryBadge(title: "无效", value: preview.invalidCount, color: .red)
+                Spacer()
+                Toggle("更新已有账号", isOn: $updateExisting)
+                    .help("按邮箱匹配并替换已有账号的 Client ID、Refresh Token 与兼容导出密码")
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            Table(preview.rows) {
+                TableColumn("行") { row in
+                    Text(String(row.lineNumber))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 45, ideal: 55, max: 65)
+                TableColumn("邮箱") { row in
+                    Text(row.emailAddress.isEmpty ? "—" : row.emailAddress)
+                        .lineLimit(1)
+                }
+                .width(min: 240, ideal: 320)
+                TableColumn("状态") { row in
+                    AccountImportDispositionBadge(disposition: row.disposition)
+                }
+                .width(min: 105, ideal: 120, max: 135)
+                TableColumn("说明") { row in
+                    Text(row.reason)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 220, ideal: 320)
+            }
+            .overlay {
+                if preview.rows.isEmpty {
+                    ContentUnavailableView(
+                        "等待导入内容",
+                        systemImage: "square.and.arrow.down",
+                        description: Text("选择 TXT 文件，或从剪贴板粘贴四段格式账号。")
+                    )
+                }
+            }
+
+            Divider()
+
+            HStack {
+                if let importError {
+                    Label(importError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                } else {
+                    Text("将导入 \(importableCount) 个账号")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("确认导入 \(importableCount) 个") {
+                    commitImport()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(importableCount == 0)
+            }
+            .padding(16)
+        }
+        .frame(minWidth: 820, minHeight: 600)
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            do {
+                guard let url = try result.get().first else { return }
+                try readFile(url)
+            } catch {
+                importError = "无法读取文件：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func readClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            importError = "剪贴板中没有文本"
+            return
+        }
+        analyze(text: text, source: "已读取剪贴板")
+    }
+
+    private func readFile(_ url: URL) throws {
+        let isSecurityScoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if isSecurityScoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values.isRegularFile == true else {
+            throw MailReaderError.config("请选择普通 TXT 文件")
+        }
+        guard let fileSize = values.fileSize,
+              fileSize <= AccountImportParser.maximumInputBytes else {
+            throw MailReaderError.config("TXT 文件超过 2 MB 限制")
+        }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= AccountImportParser.maximumInputBytes else {
+            throw MailReaderError.config("TXT 文件超过 2 MB 限制")
+        }
+        guard let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .utf16) else {
+            throw MailReaderError.config("TXT 文件不是 UTF-8 或 UTF-16 文本")
+        }
+        analyze(text: text, source: "已读取 \(url.lastPathComponent)")
+    }
+
+    private func analyze(text: String, source: String) {
+        preview = model.importPreview(text: text)
+        sourceDescription = source
+        importError = nil
+    }
+
+    private func commitImport() {
+        do {
+            let result = try model.commitAccountImport(preview: preview, updateExisting: updateExisting)
+            guard result.addedCount > 0 || result.updatedCount > 0 else {
+                importError = "没有可导入或更新的账号"
+                return
+            }
+            dismiss()
+        } catch {
+            importError = "导入失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct AccountHealthBadge: View {
+    let status: AccountHealthStatus
+
+    private var color: Color {
+        switch status {
+        case .healthy: return .green
+        case .checking: return .blue
+        case .unknown: return .secondary
+        case .permissionMismatch: return .orange
+        case .expired, .invalid, .failed: return .red
+        }
+    }
+
+    var body: some View {
+        Label(status.label, systemImage: status == .checking ? "arrow.triangle.2.circlepath" : "circle.fill")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(color)
+    }
+}
+
+struct AccountImportDispositionBadge: View {
+    let disposition: AccountImportDisposition
+
+    private var color: Color {
+        switch disposition {
+        case .new: return .green
+        case .existing: return .blue
+        case .duplicate: return .orange
+        case .invalid: return .red
+        }
+    }
+
+    var body: some View {
+        Text(disposition.label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.1), in: Capsule())
+    }
+}
+
+struct ImportSummaryBadge: View {
+    let title: String
+    let value: Int
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(title)
+            Text(String(value))
+                .fontWeight(.semibold)
+                .monospacedDigit()
+        }
+        .font(.caption)
+        .foregroundStyle(color)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(color.opacity(0.09), in: Capsule())
     }
 }
 

@@ -11,6 +11,8 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 ## Features
 
 - Native macOS SwiftUI app window.
+- Searchable, filterable, multi-select account manager for batch validation, batch mail reads, local deletion, and credential export.
+- TXT paste/file import with preview for `邮箱----密码----client_id----refresh_token`, including invalid, duplicate, existing, and new-account classification.
 - Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
 - Built-in Microsoft device-code sign-in that is started by **Save and validate** only when a refresh token is missing.
 - Automatic native read routing: reuse the last successful mode, fall back only for permission mismatches, and keep Graph/IMAP overrides in Advanced Settings.
@@ -21,7 +23,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 - Reads inbox or another IMAP mail folder.
 - Supports unread-only reads, body previews, full text body reads, pagination, and JSON output.
 - Automatically refreshes the native inbox on launch, when the app returns to the foreground, and every 60 seconds while active.
-- Stores refresh token cache locally with `0600` permissions.
+- Stores native-app passwords and tokens in macOS Keychain; the JSON account file contains metadata only and remains `0600`.
 
 ## Requirements
 
@@ -94,13 +96,13 @@ Installed app:
 /Applications/Microsoft Mail Reader.app
 ```
 
-The native app stores its config and token cache in:
+The native app stores account metadata in:
 
 ```text
-~/Library/Application Support/Microsoft Mail Reader/.env
 ~/Library/Application Support/Microsoft Mail Reader/.mail-accounts.json
-~/Library/Application Support/Microsoft Mail Reader/.ms-mail-token-cache.json
 ```
+
+Passwords, Client Secrets, and Refresh Tokens are stored per account in macOS Keychain. Existing plaintext native-app credentials are migrated on first launch; legacy `.env` credential fields are cleared and the legacy token cache is removed only after Keychain persistence succeeds.
 
 Launch the installed app:
 
@@ -110,12 +112,14 @@ open "/Applications/Microsoft Mail Reader.app"
 
 The native app defaults to automatic routing. OAuth2 accounts reuse the last successful protocol and switch only when Microsoft reports that the required mail permission is unavailable. Password authentication always uses IMAP. An email address is optional for Graph but required before automatic mode can fall back to IMAP.
 
+To manage accounts in bulk, click **Manage** beside the account picker. Import accepts a TXT file or clipboard text and shows only email addresses and classification results before committing. Batch tasks run with bounded concurrency, keep one account failure from stopping the others, and save rotated Refresh Tokens per account. **Delete local records** never changes server mail or the Microsoft account. **Export credentials** is an explicit plaintext export and writes the selected file with `0600` permissions.
+
 To add a Microsoft account without manually creating a refresh token:
 
 1. Add a new account in the native app and leave authentication on `OAuth2`. The bundled public Client ID is filled automatically; a different compatible Client ID can be entered in **Advanced Settings**.
 2. If you use a different app registration, enable **Allow public client flows**, add delegated Microsoft Graph `Mail.Read` permission, and replace the Client ID in **Advanced Settings**.
 3. Click **Save and validate**. With no refresh token present, the app copies the short login code and opens Microsoft's official device-login page. If a refresh token is already present, it validates it directly without showing the web sign-in flow. After validation succeeds, the mailbox is loaded and displayed immediately; a second refresh click is not required.
-4. Complete sign-in and consent in the browser. The app validates `Mail.Read`, stores the refresh token locally with user-only permissions, switches the account to Graph, and removes any saved IMAP password for that account.
+4. Complete sign-in and consent in the browser. The app validates `Mail.Read`, stores the refresh token in macOS Keychain, switches the account to Graph, and removes any saved IMAP password for that account.
 
 The app blocks password authentication before any network request when the IMAP server is an Outlook/Microsoft 365 server. Microsoft disabled Basic Authentication for Outlook.com, so a password that works on the web cannot be used as an IMAP `LOGIN` credential. In this case, **Save and validate** changes the account to OAuth2 and starts web sign-in only if no refresh token is available. Password mode remains available for other IMAP servers that explicitly support it.
 
@@ -158,9 +162,10 @@ By default it listens only on `127.0.0.1` and protects `/api/*` endpoints with a
 ## Security Notes
 
 - Never share refresh tokens, access tokens, `.env`, or `.ms-mail-token-cache.json`.
-- Never share `.mail-accounts.json`; it can contain multiple saved refresh tokens and IMAP passwords.
+- The native `.mail-accounts.json` contains account metadata but no passwords, Client Secrets, or Refresh Tokens. Email addresses may still be present, so treat it as private.
+- Explicit credential exports contain plaintext passwords and Refresh Tokens. Store or transmit them only through a trusted channel; exported files are created with `0600` permissions.
 - Device login codes and access tokens are kept only in memory. The login code is copied to the clipboard only after the user starts sign-in.
-- Microsoft may return a rotated refresh token. This project caches it locally in `.ms-mail-token-cache.json` with `0600` permissions.
+- Microsoft may return a rotated Refresh Token. The native app replaces the corresponding account's Keychain value; it does not write the rotated token to JSON or logs.
 - Graph mode requests delegated Graph read access. IMAP OAuth2 exchanges the saved refresh token for an access token and authenticates with SASL XOAUTH2; password mode sends the configured password only to the selected IMAP server over SSL/TLS.
 - The native app is ad-hoc signed for local use. Public distribution to other Macs requires Developer ID signing, notarization, and stapling.
 
