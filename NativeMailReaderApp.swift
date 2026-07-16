@@ -1318,6 +1318,28 @@ struct AccountBatchRecoveryPolicy {
     }
 }
 
+enum AccountReauthorizationLaunchDecision: Equatable, Sendable {
+    case start
+    case busy
+    case notRequired
+}
+
+struct AccountReauthorizationLaunchPolicy {
+    static func decision(
+        isBusy: Bool,
+        isAccountBatchRunning: Bool,
+        status: AccountHealthStatus
+    ) -> AccountReauthorizationLaunchDecision {
+        guard status.requiresInteractiveReauthentication else {
+            return .notRequired
+        }
+        guard !isBusy, !isAccountBatchRunning else {
+            return .busy
+        }
+        return .start
+    }
+}
+
 struct AccountBatchStateReduction: Sendable {
     let accounts: [MailAccountProfile]
     let fetchedMessagesByAccountID: [String: [MailMessage]]
@@ -3060,6 +3082,7 @@ final class MailViewModel: ObservableObject {
     @Published var statusText = ""
     @Published var errorMessage: String?
     @Published var microsoftSignInPrompt: MicrosoftSignInPrompt?
+    @Published private(set) var isMicrosoftSignInActive = false
     @Published private(set) var isAccountBatchRunning = false
     @Published private(set) var accountBatchCompleted = 0
     @Published private(set) var accountBatchTotal = 0
@@ -3177,18 +3200,29 @@ final class MailViewModel: ObservableObject {
         }
     }
 
-    func reauthorizeManagedAccount(id: String) {
-        guard !isBusy, !isAccountBatchRunning else {
-            errorMessage = "请先等待当前操作结束"
-            return
+    @discardableResult
+    func reauthorizeManagedAccount(id: String) -> Bool {
+        guard let account = accounts.first(where: { $0.id == id }) else {
+            errorMessage = "所选账号不存在"
+            return false
         }
-        guard let account = accounts.first(where: { $0.id == id }),
-              account.healthStatus.requiresInteractiveReauthentication else {
+        switch AccountReauthorizationLaunchPolicy.decision(
+            isBusy: isBusy,
+            isAccountBatchRunning: isAccountBatchRunning,
+            status: account.healthStatus
+        ) {
+        case .busy:
+            errorMessage = "当前读取或批量任务尚未结束；完成后即可重新授权"
+            statusText = "重新授权尚未开始"
+            return false
+        case .notRequired:
             errorMessage = "所选账号当前不需要重新授权"
-            return
+            return false
+        case .start:
+            break
         }
         selectAccount(id: id, refreshIfActive: false)
-        startMicrosoftSignIn()
+        return startMicrosoftSignIn()
     }
 
     func setReadPreference(_ preference: MailReadPreference) {
@@ -3580,9 +3614,12 @@ final class MailViewModel: ObservableObject {
         }
     }
 
-    func startMicrosoftSignIn() {
+    @discardableResult
+    func startMicrosoftSignIn() -> Bool {
         guard !isBusy, !isAccountBatchRunning else {
-            return
+            errorMessage = "当前读取或批量任务尚未结束；完成后即可重新授权"
+            statusText = "Microsoft 登录尚未开始"
+            return false
         }
 
         reuseOAuthRegistrationIfAvailable()
@@ -3604,10 +3641,11 @@ final class MailViewModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
             statusText = "Microsoft 登录尚未开始"
-            return
+            return false
         }
 
         isBusy = true
+        isMicrosoftSignInActive = true
         errorMessage = nil
         microsoftSignInPrompt = nil
         statusText = "正在向 Microsoft 申请登录验证码..."
@@ -3639,8 +3677,13 @@ final class MailViewModel: ObservableObject {
                     verificationURL: verificationURL
                 )
                 self.copyMicrosoftSignInCode()
-                NSWorkspace.shared.open(verificationURL)
-                self.statusText = "登录验证码已复制；请在浏览器完成 Microsoft 登录"
+                let opened = NSWorkspace.shared.open(verificationURL)
+                if opened {
+                    self.statusText = "登录验证码已复制；请在网页代码框按 ⌘V"
+                } else {
+                    self.errorMessage = "未能自动打开 Microsoft 登录网页；请点击“重新打开网页”"
+                    self.statusText = "登录验证码已复制；等待打开 Microsoft 登录网页"
+                }
 
                 let token = try await GraphClient.pollDeviceAuthorizationToken(
                     clientID: cleanClientID,
@@ -3724,10 +3767,12 @@ final class MailViewModel: ObservableObject {
             }
             if self.microsoftSignInID == signInID {
                 self.isBusy = false
+                self.isMicrosoftSignInActive = false
                 self.microsoftSignInTask = nil
                 self.microsoftSignInID = nil
             }
         }
+        return true
     }
 
     func cancelMicrosoftSignIn() {
@@ -3740,6 +3785,7 @@ final class MailViewModel: ObservableObject {
         clearMicrosoftSignInCodeFromPasteboard()
         microsoftSignInPrompt = nil
         isBusy = false
+        isMicrosoftSignInActive = false
         statusText = "已取消 Microsoft 登录"
     }
 
@@ -3763,7 +3809,12 @@ final class MailViewModel: ObservableObject {
         guard let url = microsoftSignInPrompt?.verificationURL else {
             return
         }
-        NSWorkspace.shared.open(url)
+        if NSWorkspace.shared.open(url) {
+            errorMessage = nil
+            statusText = "登录验证码已复制；请在网页代码框按 ⌘V"
+        } else {
+            errorMessage = "仍未能打开 Microsoft 登录网页，请检查默认浏览器后重试"
+        }
     }
 
     func useOAuth2Authentication() {
@@ -4511,6 +4562,17 @@ struct ContentView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 1080, maxWidth: .infinity, minHeight: 700, maxHeight: .infinity)
+        .overlay(alignment: .top) {
+            if model.isMicrosoftSignInActive {
+                MicrosoftSignInProgressView()
+                    .frame(maxWidth: 500)
+                    .padding(.top, 18)
+                    .padding(.horizontal, 18)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(10)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: model.isMicrosoftSignInActive)
         .onAppear {
             model.setAutomaticRefreshActive(scenePhase == .active)
         }
@@ -4672,9 +4734,6 @@ struct SidebarView: View {
                             .disabled(model.isBusy)
                             .acceptsFirstMouse()
 
-                        if model.microsoftSignInPrompt != nil {
-                            MicrosoftSignInProgressView()
-                        }
                     }
                 }
 
@@ -4973,6 +5032,12 @@ struct AccountManagerView: View {
                         Button("取消") { model.cancelAccountBatch() }
                     }
                 }
+                if reauthorizationAccountID != nil && model.isBusy && !model.isAccountBatchRunning {
+                    Label("当前读取完成后即可重新授权", systemImage: "hourglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
 
                 HStack(spacing: 10) {
                     Button {
@@ -4987,12 +5052,14 @@ struct AccountManagerView: View {
 
                     Button {
                         guard let id = reauthorizationAccountID else { return }
-                        model.reauthorizeManagedAccount(id: id)
-                        dismiss()
+                        if model.reauthorizeManagedAccount(id: id) {
+                            dismiss()
+                        }
                     } label: {
-                        Label("重新授权", systemImage: "key.fill")
+                        Label(model.isBusy ? "读取中…" : "重新授权", systemImage: model.isBusy ? "hourglass" : "key.fill")
                     }
-                    .disabled(reauthorizationAccountID == nil || model.isAccountBatchRunning)
+                    .disabled(reauthorizationAccountID == nil || model.isBusy || model.isAccountBatchRunning)
+                    .acceptsFirstMouse()
                     .help("使用原 Client ID 重新登录 Microsoft，并替换已失效的 Refresh Token")
 
                     Button {
@@ -5426,33 +5493,56 @@ struct MicrosoftSignInProgressView: View {
     @EnvironmentObject private var model: MailViewModel
 
     var body: some View {
-        if let prompt = model.microsoftSignInPrompt {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("请在浏览器完成 Microsoft 登录")
-                        .font(.caption.weight(.semibold))
-                }
+        VStack(alignment: .leading, spacing: 12) {
+            if let prompt = model.microsoftSignInPrompt {
+                Label("Microsoft 验证码已复制", systemImage: "checkmark.shield.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.accentColor)
                 Text(prompt.userCode)
-                    .font(.system(.title3, design: .monospaced).weight(.bold))
+                    .font(.system(size: 30, weight: .bold, design: .monospaced))
                     .textSelection(.enabled)
+                    .privacySensitive()
+                    .accessibilityLabel("Microsoft 登录验证码")
+                    .accessibilityValue(prompt.userCode)
+                Text("在已打开的 Microsoft 网页“代码”框中按 ⌘V，然后点“下一步”。这不是邮箱密码。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button("复制验证码") {
-                        model.copyMicrosoftSignInCode()
-                    }
-                    Button("重新打开网页") {
-                        model.reopenMicrosoftSignInPage()
-                    }
-                    Button("取消", role: .cancel) {
-                        model.cancelMicrosoftSignIn()
-                    }
+                    Button("复制验证码") { model.copyMicrosoftSignInCode() }
+                        .acceptsFirstMouse()
+                    Button("重新打开网页") { model.reopenMicrosoftSignInPage() }
+                        .acceptsFirstMouse()
+                    Spacer(minLength: 0)
+                    Button("取消", role: .cancel) { model.cancelMicrosoftSignIn() }
+                        .acceptsFirstMouse()
                 }
                 .buttonStyle(.bordered)
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    ProgressView()
+                        .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("正在申请 Microsoft 登录验证码…")
+                            .font(.headline)
+                        Text("只需点击一次，请稍候；验证码生成后会自动复制并打开网页。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button("取消", role: .cancel) { model.cancelMicrosoftSignIn() }
+                        .buttonStyle(.bordered)
+                        .acceptsFirstMouse()
+                }
             }
-            .padding(10)
-            .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
     }
 }
 

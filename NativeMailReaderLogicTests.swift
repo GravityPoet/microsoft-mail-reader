@@ -96,6 +96,46 @@ struct NativeMailReaderLogicTests {
             "普通请求失败不能被误报为需要重新授权"
         )
         try expect(
+            AccountReauthorizationLaunchPolicy.decision(
+                isBusy: false,
+                isAccountBatchRunning: false,
+                status: .expired
+            ) == .start,
+            "空闲时授权过期账号必须一次点击即可启动重新授权"
+        )
+        try expect(
+            AccountReauthorizationLaunchPolicy.decision(
+                isBusy: false,
+                isAccountBatchRunning: false,
+                status: .permissionMismatch
+            ) == .start,
+            "空闲时权限不匹配账号必须允许重新授权"
+        )
+        try expect(
+            AccountReauthorizationLaunchPolicy.decision(
+                isBusy: true,
+                isAccountBatchRunning: false,
+                status: .expired
+            ) == .busy,
+            "普通读取进行中不能静默吞掉重新授权点击"
+        )
+        try expect(
+            AccountReauthorizationLaunchPolicy.decision(
+                isBusy: false,
+                isAccountBatchRunning: true,
+                status: .expired
+            ) == .busy,
+            "批量任务进行中不能启动重新授权"
+        )
+        try expect(
+            AccountReauthorizationLaunchPolicy.decision(
+                isBusy: false,
+                isAccountBatchRunning: false,
+                status: .healthy
+            ) == .notRequired,
+            "正常账号不能被误导进入重新授权"
+        )
+        try expect(
             AccountBatchRecoveryPolicy.errorMessage(
                 failureCount: 3,
                 failureStatuses: [.expired, .failed, .permissionMismatch]
