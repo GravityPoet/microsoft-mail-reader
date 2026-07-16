@@ -188,24 +188,104 @@ struct NativeMailReaderLogicTests {
             "必须拒绝伪造的 Microsoft 登录域名"
         )
         try expect(
-            MicrosoftSignInBrowser.allCases.map(\.label) == ["系统默认浏览器", "Chromium", "Chromium 无痕"],
-            "重新授权必须提供默认浏览器、Chromium 和 Chromium 无痕选项"
+            MicrosoftSignInBrowser.allCases.map(\.label) == ["系统默认浏览器", "Cloak Picker 账号"],
+            "重新授权必须提供默认浏览器和 Cloak Picker 账号选项"
         )
         try expect(
-            MicrosoftBrowserLaunchPolicy.arguments(for: .chromiumIncognito) == ["--incognito"],
-            "Chromium 无痕模式必须传递 --incognito 参数"
+            AccountReauthorizationOpenPolicy.primaryBrowser == .cloakPicker
+                && AccountReauthorizationOpenPolicy.fallbackBrowsers == [.systemDefault],
+            "重新授权主按钮必须直接打开 Cloak Picker 账号选择器，系统默认浏览器只能作为备用入口"
         )
         try expect(
-            MicrosoftBrowserLaunchPolicy.arguments(for: .chromium).isEmpty,
-            "普通 Chromium 模式不能误传无痕参数"
+            CloakPickerPolicy.normalizedAccountName("account@example.com") == "account@example.com",
+            "Cloak Picker 账号名必须接受现有邮箱式名称"
         )
         try expect(
-            MicrosoftBrowserLaunchPolicy.createsNewApplicationInstance(for: .chromiumIncognito),
-            "Chromium 无痕模式必须新开应用实例以避免复用普通窗口"
+            CloakPickerPolicy.normalizedAccountName("../escape") == nil,
+            "Cloak Picker 账号名必须拒绝路径穿越"
         )
         try expect(
-            !MicrosoftBrowserLaunchPolicy.addsToRecentItems(for: .chromiumIncognito),
-            "Chromium 无痕模式不能把授权页面加入系统最近项目"
+            CloakPickerPolicy.normalizedAccountName("中文账号") == nil,
+            "账号名校验必须与 NoTrace 启动脚本的 ASCII 白名单一致"
+        )
+        try expect(
+            CloakPickerPolicy.normalizedAccountName("main") == nil,
+            "Cloak Picker 保留的 main 资料目录不能作为隔离账号"
+        )
+        let syntheticHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mail-reader-cloak-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: syntheticHome) }
+        let syntheticAccountBase = CloakPickerPolicy.accountBaseURL(homeDirectory: syntheticHome)
+        try FileManager.default.createDirectory(
+            at: syntheticAccountBase.appendingPathComponent("selected@example.com", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        let archivedAccountURL = syntheticAccountBase.appendingPathComponent("archived@example.com", isDirectory: true)
+        try FileManager.default.createDirectory(at: archivedAccountURL, withIntermediateDirectories: true)
+        try Data().write(to: archivedAccountURL.appendingPathComponent(".cloak-archived"))
+        try FileManager.default.createDirectory(
+            at: syntheticAccountBase.appendingPathComponent("invalid name", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        let outsideAccountURL = syntheticHome.appendingPathComponent("outside-account", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideAccountURL, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: syntheticAccountBase.appendingPathComponent("linked@example.com"),
+            withDestinationURL: outsideAccountURL
+        )
+        let listedCloakAccounts = try CloakPickerIntegration.listAccounts(homeDirectory: syntheticHome)
+        try expect(
+            listedCloakAccounts.map(\.name) == ["selected@example.com"],
+            "账号列表必须过滤归档账号、非法目录名和符号链接"
+        )
+        let syntheticLauncherURL = CloakPickerPolicy.launcherScriptURL(homeDirectory: syntheticHome)
+        try FileManager.default.createDirectory(
+            at: syntheticLauncherURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("#!/bin/bash\nexit 0\n".utf8).write(to: syntheticLauncherURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: syntheticLauncherURL.path
+        )
+        let trustedMicrosoftURL = URL(string: "https://microsoft.com/devicelogin")!
+        let cloakProcess = try CloakPickerIntegration.makeLaunchProcess(
+            accountName: "selected@example.com",
+            verificationURL: trustedMicrosoftURL,
+            homeDirectory: syntheticHome
+        )
+        try expect(
+            cloakProcess.executableURL?.path == "/bin/bash"
+                && cloakProcess.arguments == [
+                    syntheticLauncherURL.path,
+                    "selected@example.com",
+                    trustedMicrosoftURL.absoluteString
+                ],
+            "Cloak 启动必须使用参数数组传递启动器、账号名和已验证的 Microsoft URL"
+        )
+        try expect(
+            cloakProcess.environment?["CLOAK_ACCOUNT_BASE"] == syntheticAccountBase.path,
+            "Cloak 启动必须锁定到 NoTrace 隔离账号目录"
+        )
+        let sanitizedEnvironment = CloakPickerPolicy.launchEnvironment(
+            source: [
+                "LANG": "zh_CN.UTF-8",
+                "CLOAK_PREFLIGHT": "strict",
+                "OPENAI_API_KEY": "must-not-propagate",
+                "UNRELATED_SECRET": "must-not-propagate"
+            ],
+            homeDirectory: syntheticHome,
+            repositoryURL: syntheticLauncherURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent(),
+            accountBaseURL: syntheticAccountBase
+        )
+        try expect(
+            sanitizedEnvironment["LANG"] == "zh_CN.UTF-8"
+                && sanitizedEnvironment["CLOAK_PREFLIGHT"] == "strict"
+                && sanitizedEnvironment["OPENAI_API_KEY"] == nil
+                && sanitizedEnvironment["UNRELATED_SECRET"] == nil,
+            "Cloak 浏览器子进程只能继承明确允许的环境变量"
         )
         let rejectedBrowserURL = await MicrosoftBrowserLauncher.open(
             URL(string: "https://example.com")!,
@@ -214,6 +294,14 @@ struct NativeMailReaderLogicTests {
         try expect(
             !rejectedBrowserURL,
             "浏览器启动器必须拒绝非 Microsoft 登录地址"
+        )
+        let rejectedBareCloakLaunch = await MicrosoftBrowserLauncher.open(
+            trustedMicrosoftURL,
+            using: .cloakPicker
+        )
+        try expect(
+            !rejectedBareCloakLaunch,
+            "Cloak Picker 模式不能退化为裸 Chromium 或系统浏览器启动"
         )
         try expect(
             MicrosoftAuthenticationPolicy.pollingDisposition(errorCode: "authorization_pending") == .pending,

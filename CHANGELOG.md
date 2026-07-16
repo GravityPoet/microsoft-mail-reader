@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added browser choices for Microsoft reauthorization: system default, Chromium, and Chromium incognito, with the same choices available when reopening the device-login page.
+- Replaced bare Chromium reauthorization with a searchable Cloak Picker account selector; the primary reauthorization button now opens that selector directly, while the system browser remains only in the fallback menu.
 - Made the `0600` local credential file the default and added one global opt-in macOS Keychain switch that transactionally migrates every account into one Keychain bundle.
 - Raised the bounded account batch concurrency from three to five while preserving per-account failure isolation and retry handling.
 - Fixed the account manager's oversized empty footer area on large windows and kept the Microsoft device code visible in a compact nonactivating floating panel above the browser.

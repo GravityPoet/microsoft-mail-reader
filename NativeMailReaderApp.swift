@@ -77,8 +77,7 @@ enum IMAPAuthenticationMode: String, Codable, CaseIterable, Identifiable, Sendab
 
 enum MicrosoftSignInBrowser: String, Codable, CaseIterable, Identifiable, Sendable {
     case systemDefault = "system-default"
-    case chromium = "chromium"
-    case chromiumIncognito = "chromium-incognito"
+    case cloakPicker = "cloak-picker"
 
     var id: String { rawValue }
 
@@ -86,10 +85,8 @@ enum MicrosoftSignInBrowser: String, Codable, CaseIterable, Identifiable, Sendab
         switch self {
         case .systemDefault:
             return "系统默认浏览器"
-        case .chromium:
-            return "Chromium"
-        case .chromiumIncognito:
-            return "Chromium 无痕"
+        case .cloakPicker:
+            return "Cloak Picker 账号"
         }
     }
 
@@ -97,10 +94,8 @@ enum MicrosoftSignInBrowser: String, Codable, CaseIterable, Identifiable, Sendab
         switch self {
         case .systemDefault:
             return "safari"
-        case .chromium:
-            return "globe"
-        case .chromiumIncognito:
-            return "eye.slash"
+        case .cloakPicker:
+            return "person.crop.circle.badge.checkmark"
         }
     }
 
@@ -108,12 +103,15 @@ enum MicrosoftSignInBrowser: String, Codable, CaseIterable, Identifiable, Sendab
         switch self {
         case .systemDefault:
             return "仍未能打开 Microsoft 登录网页，请检查默认浏览器后重试"
-        case .chromium:
-            return "未找到 Chromium；请先安装 Chromium，或改选系统默认浏览器"
-        case .chromiumIncognito:
-            return "未能打开 Chromium 无痕；请确认已安装 Chromium，必要时先退出现有 Chromium 后重试"
+        case .cloakPicker:
+            return "未能通过 Cloak Picker 账号启动授权页；请确认 Cloak Picker、NoTrace 启动器和所选账号仍可用"
         }
     }
+}
+
+struct AccountReauthorizationOpenPolicy {
+    static let primaryBrowser = MicrosoftSignInBrowser.cloakPicker
+    static let fallbackBrowsers = [MicrosoftSignInBrowser.systemDefault]
 }
 
 enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -460,7 +458,7 @@ final class MicrosoftSignInFloatingPanelController {
     func show(
         prompt: MicrosoftSignInPrompt,
         copyCode: @escaping () -> Void,
-        reopenPage: @escaping (MicrosoftSignInBrowser) -> Void,
+        reopenPage: @escaping () -> Void,
         cancel: @escaping () -> Void
     ) {
         let rootView = MicrosoftSignInFloatingPanelView(
@@ -753,24 +751,222 @@ struct MicrosoftAuthenticationPolicy {
     }
 }
 
-struct MicrosoftBrowserLaunchPolicy {
-    static let chromiumBundleIdentifier = "org.chromium.Chromium"
+struct CloakPickerAccount: Identifiable, Hashable, Sendable {
+    let name: String
 
-    static func arguments(for browser: MicrosoftSignInBrowser) -> [String] {
-        switch browser {
-        case .systemDefault, .chromium:
-            return []
-        case .chromiumIncognito:
-            return ["--incognito"]
+    var id: String { name }
+}
+
+struct CloakPickerPolicy {
+    static let pickerBundleIdentifier = "local.cloak.picker"
+
+    static func normalizedAccountName(_ rawValue: String?) -> String? {
+        guard let rawValue else {
+            return nil
+        }
+        let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._@+-".unicodeScalars)
+        guard !value.isEmpty,
+              value != "main",
+              !value.hasPrefix("."),
+              !value.hasSuffix("."),
+              !value.contains(".."),
+              value.unicodeScalars.allSatisfy(allowed.contains) else {
+            return nil
+        }
+        return value
+    }
+
+    static func accountBaseURL(homeDirectory: URL) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent("NoTrace Browser/Accounts", isDirectory: true)
+    }
+
+    static func launcherScriptURL(homeDirectory: URL) -> URL {
+        homeDirectory
+            .appendingPathComponent("Tools/AI-tools/notrace-browser", isDirectory: true)
+            .appendingPathComponent("packaging/launch-account.sh", isDirectory: false)
+    }
+
+    static func launchArguments(
+        accountName: String,
+        verificationURL: URL,
+        launcherScriptURL: URL
+    ) -> [String]? {
+        guard let normalizedName = normalizedAccountName(accountName),
+              MicrosoftAuthenticationPolicy.trustedVerificationURL(verificationURL.absoluteString) != nil else {
+            return nil
+        }
+        return [launcherScriptURL.path, normalizedName, verificationURL.absoluteString]
+    }
+
+    static func launchEnvironment(
+        source: [String: String],
+        homeDirectory: URL,
+        repositoryURL: URL,
+        accountBaseURL: URL
+    ) -> [String: String] {
+        let allowedKeys = [
+            "LANG",
+            "LC_ALL",
+            "LOGNAME",
+            "TMPDIR",
+            "TZ",
+            "USER",
+            "CLOAK_ALLOW_PRIVACY_FAIL",
+            "CLOAK_BROWSER_BIN",
+            "CLOAK_BROWSER_ROOT",
+            "CLOAK_COMPANION_PAGE_SPOOF",
+            "CLOAK_EXTRA_EXTENSIONS",
+            "CLOAK_EXTRA_EXTENSIONS_DIR",
+            "CLOAK_JS_FINGERPRINT",
+            "CLOAK_PREFLIGHT",
+            "CLOAK_RELAY_SUPERVISOR_BIN",
+            "CLOAK_SKIP_GEO",
+            "LOCALE"
+        ]
+        var environment = source.filter { allowedKeys.contains($0.key) }
+        environment["HOME"] = homeDirectory.path
+        environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        environment["CLOAK_REPO_ROOT"] = repositoryURL.path
+        environment["CLOAK_ACCOUNT_BASE"] = accountBaseURL.path
+        return environment
+    }
+}
+
+enum CloakPickerIntegrationError: LocalizedError {
+    case accountStoreUnavailable
+    case accountUnavailable
+    case launcherUnavailable
+    case untrustedVerificationURL
+
+    var errorDescription: String? {
+        switch self {
+        case .accountStoreUnavailable:
+            return "未找到 Cloak Picker 账号目录"
+        case .accountUnavailable:
+            return "所选 Cloak Picker 账号不存在、已归档或名称不合法"
+        case .launcherUnavailable:
+            return "未找到 NoTrace 的 Cloak 账号启动器"
+        case .untrustedVerificationURL:
+            return "Microsoft 登录地址未通过安全校验"
         }
     }
+}
 
-    static func createsNewApplicationInstance(for browser: MicrosoftSignInBrowser) -> Bool {
-        browser == .chromiumIncognito
+struct CloakPickerIntegration {
+    static func listAccounts(
+        fileManager: FileManager = .default,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws -> [CloakPickerAccount] {
+        let accountBaseURL = CloakPickerPolicy.accountBaseURL(homeDirectory: homeDirectory)
+        var isDirectory: ObjCBool = false
+        let accountBaseValues = try? accountBaseURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard fileManager.fileExists(atPath: accountBaseURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              accountBaseValues?.isSymbolicLink != true else {
+            throw CloakPickerIntegrationError.accountStoreUnavailable
+        }
+
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isHiddenKey]
+        return try fileManager
+            .contentsOfDirectory(
+                at: accountBaseURL,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles]
+            )
+            .compactMap { url -> CloakPickerAccount? in
+                let values = try? url.resourceValues(forKeys: keys)
+                guard values?.isDirectory == true,
+                      values?.isSymbolicLink != true,
+                      values?.isHidden != true,
+                      let name = CloakPickerPolicy.normalizedAccountName(url.lastPathComponent),
+                      !fileManager.fileExists(atPath: url.appendingPathComponent(".cloak-trashed").path),
+                      !fileManager.fileExists(atPath: url.appendingPathComponent(".cloak-archived").path) else {
+                    return nil
+                }
+                return CloakPickerAccount(name: name)
+            }
+            .sorted {
+                $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
     }
 
-    static func addsToRecentItems(for browser: MicrosoftSignInBrowser) -> Bool {
-        browser != .chromiumIncognito
+    @MainActor
+    static func openPicker(fileManager: FileManager = .default) -> Bool {
+        let canonicalURL = URL(fileURLWithPath: "/Applications/Cloak Picker.app", isDirectory: true)
+        let applicationURL = fileManager.fileExists(atPath: canonicalURL.path)
+            ? canonicalURL
+            : NSWorkspace.shared.urlForApplication(
+                withBundleIdentifier: CloakPickerPolicy.pickerBundleIdentifier
+            )
+        guard let applicationURL else {
+            return false
+        }
+        return NSWorkspace.shared.open(applicationURL)
+    }
+
+    @MainActor
+    static func makeLaunchProcess(
+        accountName: String,
+        verificationURL: URL,
+        fileManager: FileManager = .default,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws -> Process {
+        guard MicrosoftAuthenticationPolicy.trustedVerificationURL(verificationURL.absoluteString) != nil else {
+            throw CloakPickerIntegrationError.untrustedVerificationURL
+        }
+
+        let accountBaseURL = CloakPickerPolicy.accountBaseURL(homeDirectory: homeDirectory)
+        let accountBaseValues = try? accountBaseURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard accountBaseValues?.isSymbolicLink != true else {
+            throw CloakPickerIntegrationError.accountStoreUnavailable
+        }
+        guard let normalizedName = CloakPickerPolicy.normalizedAccountName(accountName) else {
+            throw CloakPickerIntegrationError.accountUnavailable
+        }
+        let accountURL = accountBaseURL.appendingPathComponent(normalizedName, isDirectory: true)
+        var isDirectory: ObjCBool = false
+        let accountValues = try? accountURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard fileManager.fileExists(atPath: accountURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              accountValues?.isSymbolicLink != true,
+              !fileManager.fileExists(atPath: accountURL.appendingPathComponent(".cloak-trashed").path),
+              !fileManager.fileExists(atPath: accountURL.appendingPathComponent(".cloak-archived").path) else {
+            throw CloakPickerIntegrationError.accountUnavailable
+        }
+
+        let launcherURL = CloakPickerPolicy.launcherScriptURL(homeDirectory: homeDirectory)
+        let launcherValues = try? launcherURL.resourceValues(
+            forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+        )
+        guard launcherValues?.isRegularFile == true,
+              launcherValues?.isSymbolicLink != true,
+              fileManager.isExecutableFile(atPath: launcherURL.path),
+              let arguments = CloakPickerPolicy.launchArguments(
+                accountName: normalizedName,
+                verificationURL: verificationURL,
+                launcherScriptURL: launcherURL
+              ) else {
+            throw CloakPickerIntegrationError.launcherUnavailable
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = arguments
+        let repositoryURL = launcherURL.deletingLastPathComponent().deletingLastPathComponent()
+        process.currentDirectoryURL = repositoryURL
+        process.environment = CloakPickerPolicy.launchEnvironment(
+            source: ProcessInfo.processInfo.environment,
+            homeDirectory: homeDirectory,
+            repositoryURL: repositoryURL,
+            accountBaseURL: accountBaseURL
+        )
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return process
     }
 }
 
@@ -780,46 +976,10 @@ struct MicrosoftBrowserLauncher {
         guard MicrosoftAuthenticationPolicy.trustedVerificationURL(url.absoluteString) != nil else {
             return false
         }
-
-        switch browser {
-        case .systemDefault:
-            return NSWorkspace.shared.open(url)
-        case .chromium, .chromiumIncognito:
-            guard let applicationURL = chromiumApplicationURL() else {
-                return false
-            }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            configuration.addsToRecentItems = MicrosoftBrowserLaunchPolicy.addsToRecentItems(for: browser)
-            configuration.createsNewApplicationInstance = MicrosoftBrowserLaunchPolicy.createsNewApplicationInstance(for: browser)
-            configuration.allowsRunningApplicationSubstitution = false
-            configuration.arguments = MicrosoftBrowserLaunchPolicy.arguments(for: browser)
-            return await withCheckedContinuation { continuation in
-                NSWorkspace.shared.open(
-                    [url],
-                    withApplicationAt: applicationURL,
-                    configuration: configuration
-                ) { _, error in
-                    continuation.resume(returning: error == nil)
-                }
-            }
+        guard browser == .systemDefault else {
+            return false
         }
-    }
-
-    private static func chromiumApplicationURL() -> URL? {
-        if #available(macOS 12.0, *),
-           let applicationURL = NSWorkspace.shared
-            .urlsForApplications(withBundleIdentifier: MicrosoftBrowserLaunchPolicy.chromiumBundleIdentifier)
-            .first,
-           FileManager.default.fileExists(atPath: applicationURL.path) {
-            return applicationURL
-        }
-
-        let candidates = [
-            URL(fileURLWithPath: "/Applications/Chromium.app"),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/Chromium.app")
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+        return NSWorkspace.shared.open(url)
     }
 }
 
@@ -3688,6 +3848,7 @@ final class MailViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var microsoftSignInPrompt: MicrosoftSignInPrompt?
     @Published var microsoftSignInBrowser: MicrosoftSignInBrowser = .systemDefault
+    @Published private(set) var microsoftSignInCloakAccountName: String?
     @Published private(set) var isMicrosoftSignInActive = false
     @Published private(set) var isAccountBatchRunning = false
     @Published private(set) var accountBatchCompleted = 0
@@ -3701,6 +3862,7 @@ final class MailViewModel: ObservableObject {
     private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private let microsoftSignInPanelController = MicrosoftSignInFloatingPanelController()
     private var microsoftSignInTask: Task<Void, Never>?
+    private var cloakLaunchProcess: Process?
     private var accountBatchTask: Task<Void, Never>?
     private var microsoftSignInID: UUID?
     private var isAutomaticRefreshActive = false
@@ -3757,6 +3919,26 @@ final class MailViewModel: ObservableObject {
 
     var passwordAuthenticationBlocked: Bool {
         !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: imapServer)
+    }
+
+    var shouldChooseCloakAccountBeforeSaving: Bool {
+        microsoftSignInBrowser == .cloakPicker
+            && MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
+                authenticationMode: imapAuthenticationMode,
+                server: imapServer,
+                refreshToken: refreshTokenInput
+            )
+    }
+
+    var currentCloakAccountSuggestion: String? {
+        CloakPickerPolicy.normalizedAccountName(emailAddress)
+    }
+
+    func cloakAccountSuggestion(forManagedAccountID id: String) -> String? {
+        guard let account = accounts.first(where: { $0.id == id }) else {
+            return nil
+        }
+        return CloakPickerPolicy.normalizedAccountName(account.emailAddress)
     }
 
     private var selectedAccount: MailAccountProfile? {
@@ -3841,7 +4023,11 @@ final class MailViewModel: ObservableObject {
     }
 
     @discardableResult
-    func reauthorizeManagedAccount(id: String, browser: MicrosoftSignInBrowser? = nil) -> Bool {
+    func reauthorizeManagedAccount(
+        id: String,
+        browser: MicrosoftSignInBrowser? = nil,
+        cloakAccountName: String? = nil
+    ) -> Bool {
         guard let account = accounts.first(where: { $0.id == id }) else {
             errorMessage = "所选账号不存在"
             return false
@@ -3862,7 +4048,7 @@ final class MailViewModel: ObservableObject {
             break
         }
         selectAccount(id: id, refreshIfActive: false)
-        return startMicrosoftSignIn(browser: browser)
+        return startMicrosoftSignIn(browser: browser, cloakAccountName: cloakAccountName)
     }
 
     func setReadPreference(_ preference: MailReadPreference) {
@@ -4213,7 +4399,7 @@ final class MailViewModel: ObservableObject {
         accountBatchTask = nil
     }
 
-    func saveConfig() {
+    func saveConfig(cloakAccountName: String? = nil) {
         guard !isAccountBatchRunning else {
             errorMessage = "请先等待批量任务结束"
             return
@@ -4226,7 +4412,7 @@ final class MailViewModel: ObservableObject {
             server: imapServer,
             refreshToken: refreshTokenInput
         ) {
-            startMicrosoftSignIn()
+            startMicrosoftSignIn(cloakAccountName: cloakAccountName)
             return
         }
 
@@ -4255,7 +4441,10 @@ final class MailViewModel: ObservableObject {
     }
 
     @discardableResult
-    func startMicrosoftSignIn(browser: MicrosoftSignInBrowser? = nil) -> Bool {
+    func startMicrosoftSignIn(
+        browser: MicrosoftSignInBrowser? = nil,
+        cloakAccountName: String? = nil
+    ) -> Bool {
         guard !isBusy, !isAccountBatchRunning else {
             errorMessage = "当前读取或批量任务尚未结束；完成后即可重新授权"
             statusText = "Microsoft 登录尚未开始"
@@ -4263,6 +4452,20 @@ final class MailViewModel: ObservableObject {
         }
 
         let selectedBrowser = browser ?? microsoftSignInBrowser
+        let selectedCloakAccountName: String?
+        switch selectedBrowser {
+        case .systemDefault:
+            selectedCloakAccountName = nil
+        case .cloakPicker:
+            guard let normalizedName = CloakPickerPolicy.normalizedAccountName(cloakAccountName),
+                  let accounts = try? CloakPickerIntegration.listAccounts(),
+                  accounts.contains(where: { $0.name == normalizedName }) else {
+                errorMessage = "请先从 Cloak Picker 账号列表选择一个仍可用的账号"
+                statusText = "Microsoft 登录尚未开始"
+                return false
+            }
+            selectedCloakAccountName = normalizedName
+        }
 
         reuseOAuthRegistrationIfAvailable()
 
@@ -4287,6 +4490,7 @@ final class MailViewModel: ObservableObject {
         }
 
         microsoftSignInBrowser = selectedBrowser
+        microsoftSignInCloakAccountName = selectedCloakAccountName
 
         isBusy = true
         isMicrosoftSignInActive = true
@@ -4326,17 +4530,21 @@ final class MailViewModel: ObservableObject {
                 self.microsoftSignInPanelController.show(
                     prompt: prompt,
                     copyCode: { [weak self] in self?.copyMicrosoftSignInCode() },
-                    reopenPage: { [weak self] browser in
-                        self?.reopenMicrosoftSignInPage(using: browser)
-                    },
+                    reopenPage: { [weak self] in self?.reopenMicrosoftSignInPage() },
                     cancel: { [weak self] in self?.cancelMicrosoftSignIn() }
                 )
-                let opened = await MicrosoftBrowserLauncher.open(
+                let opened = await self.openMicrosoftSignInPage(
                     verificationURL,
-                    using: selectedBrowser
+                    browser: selectedBrowser,
+                    cloakAccountName: selectedCloakAccountName,
+                    signInID: signInID
                 )
                 if opened {
-                    self.statusText = "登录验证码已复制；已用\(selectedBrowser.label)打开，请在网页代码框按 ⌘V"
+                    if selectedBrowser == .cloakPicker {
+                        self.statusText = "登录验证码已复制；正在用所选 Cloak Picker 账号打开，请在网页代码框按 ⌘V"
+                    } else {
+                        self.statusText = "登录验证码已复制；已用系统默认浏览器打开，请在网页代码框按 ⌘V"
+                    }
                 } else {
                     self.errorMessage = selectedBrowser.unavailableMessage
                     self.statusText = "登录验证码已复制；等待打开 Microsoft 登录网页"
@@ -4425,6 +4633,7 @@ final class MailViewModel: ObservableObject {
                 self.isMicrosoftSignInActive = false
                 self.microsoftSignInTask = nil
                 self.microsoftSignInID = nil
+                self.microsoftSignInCloakAccountName = nil
             }
         }
         return true
@@ -4440,6 +4649,7 @@ final class MailViewModel: ObservableObject {
         dismissMicrosoftSignInPrompt()
         isBusy = false
         isMicrosoftSignInActive = false
+        microsoftSignInCloakAccountName = nil
         statusText = "已取消 Microsoft 登录"
     }
 
@@ -4465,23 +4675,76 @@ final class MailViewModel: ObservableObject {
         microsoftSignInPanelController.close()
     }
 
-    func reopenMicrosoftSignInPage(using browser: MicrosoftSignInBrowser? = nil) {
+    func reopenMicrosoftSignInPage() {
         guard let url = microsoftSignInPrompt?.verificationURL else {
             return
         }
-        let selectedBrowser = browser ?? microsoftSignInBrowser
-        microsoftSignInBrowser = selectedBrowser
+        let selectedBrowser = microsoftSignInBrowser
+        let selectedCloakAccountName = microsoftSignInCloakAccountName
+        let signInID = microsoftSignInID
         Task { @MainActor [weak self] in
-            let opened = await MicrosoftBrowserLauncher.open(url, using: selectedBrowser)
-            guard let self,
-                  self.microsoftSignInPrompt?.verificationURL == url else {
+            guard let self else {
+                return
+            }
+            let opened = await self.openMicrosoftSignInPage(
+                url,
+                browser: selectedBrowser,
+                cloakAccountName: selectedCloakAccountName,
+                signInID: signInID
+            )
+            guard self.microsoftSignInPrompt?.verificationURL == url else {
                 return
             }
             if opened {
                 self.errorMessage = nil
-                self.statusText = "登录验证码已复制；已用\(selectedBrowser.label)打开，请在网页代码框按 ⌘V"
+                self.statusText = selectedBrowser == .cloakPicker
+                    ? "登录验证码已复制；正在用所选 Cloak Picker 账号重新打开"
+                    : "登录验证码已复制；已用系统默认浏览器重新打开"
             } else {
                 self.errorMessage = selectedBrowser.unavailableMessage
+            }
+        }
+    }
+
+    private func openMicrosoftSignInPage(
+        _ url: URL,
+        browser: MicrosoftSignInBrowser,
+        cloakAccountName: String?,
+        signInID: UUID?
+    ) async -> Bool {
+        switch browser {
+        case .systemDefault:
+            return await MicrosoftBrowserLauncher.open(url, using: .systemDefault)
+        case .cloakPicker:
+            guard let cloakAccountName else {
+                return false
+            }
+            do {
+                let process = try CloakPickerIntegration.makeLaunchProcess(
+                    accountName: cloakAccountName,
+                    verificationURL: url
+                )
+                process.terminationHandler = { [weak self] terminatedProcess in
+                    guard terminatedProcess.terminationStatus != 0 else {
+                        return
+                    }
+                    let status = terminatedProcess.terminationStatus
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.microsoftSignInID == signInID,
+                              self.microsoftSignInPrompt?.verificationURL == url else {
+                            return
+                        }
+                        self.errorMessage = "Cloak Picker 账号启动失败（状态 \(status)）；请检查该账号的代理或隐私门禁"
+                        self.statusText = "登录验证码仍可使用；修复 Cloak 账号后点击“重新打开网页”"
+                    }
+                }
+                try process.run()
+                cloakLaunchProcess = process
+                return true
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
             }
         }
     }
@@ -5263,6 +5526,7 @@ struct SidebarView: View {
     @State private var showReadOptions = false
     @State private var showRenameAccount = false
     @State private var showAccountManager = false
+    @State private var showCloakAccountPicker = false
     @State private var renameDraft = ""
 
     var body: some View {
@@ -5370,13 +5634,13 @@ struct SidebarView: View {
                                         .textFieldStyle(.roundedBorder)
                                 }
                                 if model.readPreference == .graph || model.imapAuthenticationMode == .oauth2 {
-                                    Picker("授权打开方式", selection: $model.microsoftSignInBrowser) {
+                                    Picker("首次授权打开方式", selection: $model.microsoftSignInBrowser) {
                                         ForEach(MicrosoftSignInBrowser.allCases) { browser in
                                             Text(browser.label).tag(browser)
                                         }
                                     }
                                     .pickerStyle(.menu)
-                                    .help("重新授权时可使用系统默认浏览器、Chromium，或 Chromium 无痕窗口")
+                                    .help("仅用于“保存并验证”触发的首次登录；账号管理的“重新授权”会固定先选择 Cloak Picker 账号")
                                     SecureField("Client Secret（可选）", text: $model.clientSecret)
                                         .textFieldStyle(.roundedBorder)
                                 }
@@ -5397,7 +5661,11 @@ struct SidebarView: View {
                         }
 
                         Button {
-                            model.saveConfig()
+                            if model.shouldChooseCloakAccountBeforeSaving {
+                                showCloakAccountPicker = true
+                            } else {
+                                model.saveConfig()
+                            }
                         } label: {
                             Label(
                                 model.isBusy ? "正在验证..." : "保存并验证",
@@ -5507,6 +5775,13 @@ struct SidebarView: View {
                 .environmentObject(model)
                 .presentationSizing(.fitted)
         }
+        .sheet(isPresented: $showCloakAccountPicker) {
+            CloakPickerAccountSelectionView(
+                suggestedAccountName: model.currentCloakAccountSuggestion
+            ) { account in
+                model.saveConfig(cloakAccountName: account.name)
+            }
+        }
     }
 
     private func sidebarScrollView<Content: View>(
@@ -5551,6 +5826,183 @@ private enum AccountManagerStatusFilter: String, CaseIterable, Identifiable {
     }
 }
 
+struct CloakPickerAccountSelectionView: View {
+    @Environment(\.dismiss) private var dismiss
+    let suggestedAccountName: String?
+    let onSelect: (CloakPickerAccount) -> Void
+
+    @State private var accounts: [CloakPickerAccount] = []
+    @State private var selectedAccountName: String?
+    @State private var searchText = ""
+    @State private var errorMessage: String?
+    @State private var statusMessage = "在 Cloak Picker 新建账号后，返回这里刷新列表。"
+
+    private var filteredAccounts: [CloakPickerAccount] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return accounts
+        }
+        return accounts.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("选择 Cloak Picker 账号", systemImage: "person.crop.circle.badge.checkmark")
+                    .font(.title2.weight(.semibold))
+                Text("Microsoft 授权页会使用所选账号的独立资料目录、指纹、代理和区域设置打开。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+
+            Divider()
+
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    TextField("搜索 Cloak 账号", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                    Button {
+                        reloadAccounts()
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    .help("重新读取 Cloak Picker 账号列表")
+                }
+
+                if accounts.isEmpty {
+                    ContentUnavailableView(
+                        "尚无可用 Cloak 账号",
+                        systemImage: "person.crop.circle.badge.plus",
+                        description: Text("先打开 Cloak Picker 创建账号，再返回刷新。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if filteredAccounts.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(filteredAccounts, selection: $selectedAccountName) { account in
+                        HStack(spacing: 9) {
+                            Image(systemName: "person.crop.circle")
+                                .foregroundStyle(Color.accentColor)
+                            Text(account.name)
+                                .privacySensitive()
+                            Spacer(minLength: 0)
+                            if suggestedAccountName.map({
+                                account.name.caseInsensitiveCompare($0) == .orderedSame
+                            }) == true {
+                                Text("同名账号")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tag(account.name)
+                        .contentShape(Rectangle())
+                    }
+                    .listStyle(.inset)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+                    )
+                }
+
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(statusMessage)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(20)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button {
+                    if CloakPickerIntegration.openPicker() {
+                        errorMessage = nil
+                        statusMessage = "Cloak Picker 已打开；创建账号后回到这里，列表会自动刷新。"
+                    } else {
+                        errorMessage = "未找到 /Applications/Cloak Picker.app"
+                    }
+                } label: {
+                    Label("打开 Cloak Picker 新建账号", systemImage: "plus.app")
+                }
+
+                Spacer(minLength: 0)
+
+                Text("\(accounts.count) 个可用账号")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button("取消", role: .cancel) {
+                    dismiss()
+                }
+
+                Button("使用所选账号") {
+                    guard let selectedAccountName,
+                          let account = accounts.first(where: { $0.name == selectedAccountName }) else {
+                        return
+                    }
+                    onSelect(account)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    selectedAccountName == nil
+                        || !accounts.contains(where: { $0.name == selectedAccountName })
+                )
+            }
+            .padding(16)
+        }
+        .frame(width: 660, height: 540)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .task {
+            reloadAccounts()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            reloadAccounts()
+        }
+    }
+
+    private func reloadAccounts() {
+        do {
+            let refreshedAccounts = try CloakPickerIntegration.listAccounts()
+            accounts = refreshedAccounts
+            errorMessage = nil
+            statusMessage = refreshedAccounts.isEmpty
+                ? "尚无可用账号；请先在 Cloak Picker 创建。"
+                : "账号列表已刷新。"
+
+            if let selectedAccountName,
+               refreshedAccounts.contains(where: { $0.name == selectedAccountName }) {
+                return
+            }
+            if let suggestedAccountName,
+               let suggestedAccount = refreshedAccounts.first(where: {
+                   $0.name.caseInsensitiveCompare(suggestedAccountName) == .orderedSame
+               }) {
+                selectedAccountName = suggestedAccount.name
+            } else {
+                selectedAccountName = nil
+            }
+        } catch {
+            accounts = []
+            selectedAccountName = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 struct AccountManagerView: View {
     @EnvironmentObject private var model: MailViewModel
     @Environment(\.dismiss) private var dismiss
@@ -5558,6 +6010,7 @@ struct AccountManagerView: View {
     @State private var statusFilter: AccountManagerStatusFilter = .all
     @State private var showImport = false
     @State private var showDeleteConfirmation = false
+    @State private var showCloakAccountPicker = false
 
     private var filteredAccounts: [MailAccountProfile] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -5590,12 +6043,38 @@ struct AccountManagerView: View {
         return id
     }
 
-    private func reauthorize(using browser: MicrosoftSignInBrowser? = nil) {
+    private var suggestedCloakAccountName: String? {
+        reauthorizationAccountID.flatMap(model.cloakAccountSuggestion(forManagedAccountID:))
+    }
+
+    private func reauthorize(
+        using browser: MicrosoftSignInBrowser = AccountReauthorizationOpenPolicy.primaryBrowser
+    ) {
+        let selectedBrowser = browser
+        if selectedBrowser == .cloakPicker {
+            showCloakAccountPicker = true
+            return
+        }
         guard let id = reauthorizationAccountID,
-              model.reauthorizeManagedAccount(id: id, browser: browser) else {
+              model.reauthorizeManagedAccount(id: id, browser: selectedBrowser) else {
             return
         }
         dismiss()
+    }
+
+    private func reauthorize(using account: CloakPickerAccount) {
+        guard let id = reauthorizationAccountID,
+              model.reauthorizeManagedAccount(
+                id: id,
+                browser: .cloakPicker,
+                cloakAccountName: account.name
+              ) else {
+            return
+        }
+        showCloakAccountPicker = false
+        DispatchQueue.main.async {
+            dismiss()
+        }
     }
 
     var body: some View {
@@ -5774,13 +6253,13 @@ struct AccountManagerView: View {
                             Label(model.isBusy ? "读取中…" : "重新授权", systemImage: model.isBusy ? "hourglass" : "key.fill")
                         }
                         .acceptsFirstMouse()
-                        .help("使用原 Client ID 重新登录 Microsoft，并替换已失效的 Refresh Token")
+                        .help("先选择 Cloak Picker 隔离账号，再重新登录 Microsoft")
                         Menu {
-                            ForEach(MicrosoftSignInBrowser.allCases) { browser in
+                            ForEach(AccountReauthorizationOpenPolicy.fallbackBrowsers) { browser in
                                 Button {
                                     reauthorize(using: browser)
                                 } label: {
-                                    Label(browser.label, systemImage: browser.systemImage)
+                                    Label("改用\(browser.label)", systemImage: browser.systemImage)
                                 }
                             }
                         } label: {
@@ -5788,8 +6267,8 @@ struct AccountManagerView: View {
                                 .frame(minWidth: 14)
                         }
                         .acceptsFirstMouse()
-                        .accessibilityLabel("选择授权浏览器")
-                        .help("选择重新授权时使用的浏览器")
+                        .accessibilityLabel("备用授权打开方式")
+                        .help("主按钮固定打开 Cloak Picker 账号选择器；这里可改用系统默认浏览器")
                     }
                     .disabled(reauthorizationAccountID == nil || model.isBusy || model.isAccountBatchRunning)
 
@@ -5848,6 +6327,12 @@ struct AccountManagerView: View {
         .sheet(isPresented: $showImport) {
             AccountImportView()
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $showCloakAccountPicker) {
+            CloakPickerAccountSelectionView(
+                suggestedAccountName: suggestedCloakAccountName,
+                onSelect: reauthorize(using:)
+            )
         }
         .alert("删除本机账号记录？", isPresented: $showDeleteConfirmation) {
             Button("取消", role: .cancel) {}
@@ -6231,7 +6716,7 @@ struct IMAPCredentialFields: View {
 struct MicrosoftSignInFloatingPanelView: View {
     let prompt: MicrosoftSignInPrompt
     let copyCode: () -> Void
-    let reopenPage: (MicrosoftSignInBrowser) -> Void
+    let reopenPage: () -> Void
     let cancel: () -> Void
 
     var body: some View {
@@ -6258,15 +6743,7 @@ struct MicrosoftSignInFloatingPanelView: View {
             HStack(spacing: 8) {
                 Button("复制验证码", action: copyCode)
                     .acceptsFirstMouse()
-                Menu {
-                    ForEach(MicrosoftSignInBrowser.allCases) { browser in
-                        Button {
-                            reopenPage(browser)
-                        } label: {
-                            Label(browser.label, systemImage: browser.systemImage)
-                        }
-                    }
-                } label: {
+                Button(action: reopenPage) {
                     Label("重新打开网页", systemImage: "safari")
                 }
                     .acceptsFirstMouse()
@@ -6308,14 +6785,8 @@ struct MicrosoftSignInProgressView: View {
                 HStack(spacing: 8) {
                     Button("复制验证码") { model.copyMicrosoftSignInCode() }
                         .acceptsFirstMouse()
-                    Menu {
-                        ForEach(MicrosoftSignInBrowser.allCases) { browser in
-                            Button {
-                                model.reopenMicrosoftSignInPage(using: browser)
-                            } label: {
-                                Label(browser.label, systemImage: browser.systemImage)
-                            }
-                        }
+                    Button {
+                        model.reopenMicrosoftSignInPage()
                     } label: {
                         Label("重新打开网页", systemImage: "safari")
                     }
