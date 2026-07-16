@@ -16,6 +16,8 @@ Do not commit:
 
 - `.env`
 - `.mail-accounts.json`
+- `.mail-account-credentials.json`
+- `.credential-storage-mode`
 - `.ms-mail-token-cache.json`
 - access tokens
 - refresh tokens
@@ -26,7 +28,8 @@ Do not commit:
 ## Security Model
 
 - The native app stores config under `~/Library/Application Support/Microsoft Mail Reader/`.
-- Native multi-account profiles are stored locally in `.mail-accounts.json` with user-only permissions. This file can contain refresh tokens and IMAP passwords; short-lived OAuth access tokens are not persisted.
+- Native multi-account metadata is stored in `.mail-accounts.json` without passwords, Client Secrets, or Refresh Tokens.
+- Native credentials default to `.mail-account-credentials.json` with `0600` permissions. macOS Keychain is an explicit global option in Account Manager; it stores all accounts in one app-owned bundle, and switching verifies the complete target before clearing the old storage. Short-lived OAuth access tokens are not persisted.
 - The Python scripts read config from `.env` by default.
 - The optional web UI binds only to `127.0.0.1`.
 - The project does not send mail, delete mail, or mark mail as read.

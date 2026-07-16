@@ -14,6 +14,7 @@ EXECUTABLE="$MACOS_DIR/$APP_NAME"
 INSTALL_PATH="/Applications/$APP_NAME.app"
 INSTALL_APP="${INSTALL_APP:-1}"
 FINAL_APP_PATH="$APP_PATH"
+CODESIGN_IDENTITY="${MMR_CODESIGN_IDENTITY:-}"
 ICON_NAME="MicrosoftMailReader"
 ICONSET_DIR="$BUILD_DIR/$ICON_NAME.iconset"
 ICON_PNG="$BUILD_DIR/$ICON_NAME-1024.png"
@@ -155,9 +156,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.3.1</string>
+  <string>1.3.3</string>
   <key>CFBundleVersion</key>
-  <string>6</string>
+  <string>14</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>
@@ -168,7 +169,14 @@ PLIST
 
 chmod +x "$EXECUTABLE"
 plutil -lint "$CONTENTS_DIR/Info.plist" >/dev/null
-codesign --force --deep --sign - "$APP_PATH" >/dev/null
+if [ -z "$CODESIGN_IDENTITY" ]; then
+  if [ "$INSTALL_APP" = "1" ]; then
+    CODESIGN_IDENTITY="$("$ROOT_DIR/ensure_local_codesign_cert.sh")"
+  else
+    CODESIGN_IDENTITY="-"
+  fi
+fi
+codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_PATH" >/dev/null
 codesign --verify --deep --strict "$APP_PATH"
 
 if [ "$INSTALL_APP" = "1" ]; then

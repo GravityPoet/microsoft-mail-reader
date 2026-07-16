@@ -361,6 +361,168 @@ struct NativeMailReaderLogicTests {
             replacementExportAttributes[.posixPermissions] as? Int == 0o600,
             "覆盖导出后权限必须继续保持 0600"
         )
+
+        let fileVaultURL = temporaryRoot
+            .appendingPathComponent("file-vault", isDirectory: true)
+            .appendingPathComponent("credentials.json")
+        let fileVault = FileAccountCredentialVault(fileURL: fileVaultURL)
+        let fileCredential = AccountCredentialPayload(
+            clientSecret: syntheticToken(69),
+            refreshToken: syntheticToken(70),
+            imapPassword: "synthetic-file-password"
+        )
+        try fileVault.replaceCredentials(
+            ["file-account": fileCredential],
+            accountIDs: ["file-account"]
+        )
+        let loadedFileCredential = try fileVault.loadCredentials(accountID: "file-account")
+        try expect(
+            loadedFileCredential == fileCredential,
+            "本地凭据文件必须可保存并读取完整凭据"
+        )
+        let fileVaultAttributes = try FileManager.default.attributesOfItem(atPath: fileVaultURL.path)
+        try expect(
+            fileVaultAttributes[.posixPermissions] as? Int == 0o600,
+            "本地凭据文件权限必须是 0600"
+        )
+        try fileVault.replaceCredentials([:], accountIDs: ["file-account"])
+        let deletedFileCredential = try fileVault.loadCredentials(accountID: "file-account")
+        try expect(
+            deletedFileCredential == nil,
+            "本地凭据文件必须能删除指定账号凭据"
+        )
+
+        let defaultStorageRoot = temporaryRoot.appendingPathComponent("default-storage", isDirectory: true)
+        let defaultLocalVault = TestCredentialVault()
+        let untouchedKeychainVault = TestCredentialVault()
+        let defaultStorage = try ConfigStore(
+            appSupportDirectory: defaultStorageRoot,
+            credentialVault: defaultLocalVault,
+            keychainCredentialVault: untouchedKeychainVault
+        )
+        let storageAccounts = Array(defaultMerge.accounts.prefix(3))
+        let storagePayload = MailAccountStorePayload(
+            selectedAccountID: storageAccounts.first?.id,
+            accounts: storageAccounts
+        )
+        try defaultStorage.saveAccountState(storagePayload)
+        try expect(defaultStorage.credentialStorageMode == .localFile, "新安装必须默认使用本地文件")
+        try expect(
+            untouchedKeychainVault.totalOperationCount == 0,
+            "默认本地文件模式不得读取、写入或删除钥匙串凭据"
+        )
+        try expect(
+            storageAccounts.allSatisfy {
+                defaultLocalVault.credential(for: $0.id) == AccountCredentialPayload(account: $0)
+            },
+            "新安装必须把全部账号凭据批量写入本地存储"
+        )
+        let defaultModeText = try String(
+            contentsOf: defaultStorage.credentialStorageModeFile,
+            encoding: .utf8
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        try expect(defaultModeText == CredentialStorageMode.localFile.rawValue, "默认存储模式必须持久化")
+        let defaultModeAttributes = try FileManager.default.attributesOfItem(
+            atPath: defaultStorage.credentialStorageModeFile.path
+        )
+        try expect(
+            defaultModeAttributes[.posixPermissions] as? Int == 0o600,
+            "存储模式文件权限必须是 0600"
+        )
+
+        let legacyKeychainRoot = temporaryRoot.appendingPathComponent("legacy-keychain", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyKeychainRoot, withIntermediateDirectories: true)
+        let legacyKeychainAccountsFile = legacyKeychainRoot.appendingPathComponent(".mail-accounts.json")
+        let legacyKeychainMetadata = try JSONEncoder().encode(storagePayload)
+        try legacyKeychainMetadata.write(to: legacyKeychainAccountsFile, options: .atomic)
+        let migratedLocalVault = TestCredentialVault()
+        let legacyKeychainVault = TestCredentialVault()
+        for account in storageAccounts {
+            legacyKeychainVault.seed(
+                AccountCredentialPayload(account: account),
+                accountID: account.id
+            )
+        }
+        let legacyKeychainStore = try ConfigStore(
+            appSupportDirectory: legacyKeychainRoot,
+            credentialVault: migratedLocalVault,
+            legacyKeychainCredentialVault: legacyKeychainVault
+        )
+        let migratedKeychainState = try legacyKeychainStore.loadAccountState()
+        try expect(
+            legacyKeychainVault.bulkLoadCallCount == 1 && legacyKeychainVault.singleLoadCallCount == 0,
+            "旧版多账号钥匙串迁移必须由上层一次整批事务发起"
+        )
+        try expect(
+            migratedKeychainState.accounts.map(\.refreshToken) == storageAccounts.map(\.refreshToken),
+            "旧版钥匙串迁移必须恢复全部账号凭据"
+        )
+        try expect(
+            storageAccounts.allSatisfy {
+                migratedLocalVault.credential(for: $0.id) == AccountCredentialPayload(account: $0)
+            },
+            "旧版钥匙串凭据必须在校验后迁移到本地文件"
+        )
+        try expect(legacyKeychainVault.isEmpty, "迁移校验成功后必须清理旧钥匙串记录")
+        try expect(
+            legacyKeychainStore.credentialStorageMode == .localFile,
+            "旧版安装迁移后必须默认切换为本地文件"
+        )
+
+        let modeSwitchRoot = temporaryRoot.appendingPathComponent("mode-switch", isDirectory: true)
+        let switchLocalVault = TestCredentialVault()
+        let switchKeychainVault = TestCredentialVault()
+        let modeSwitchStore = try ConfigStore(
+            appSupportDirectory: modeSwitchRoot,
+            credentialVault: switchLocalVault,
+            keychainCredentialVault: switchKeychainVault
+        )
+        try modeSwitchStore.saveAccountState(storagePayload)
+        try modeSwitchStore.setCredentialStorageMode(.keychain, payload: storagePayload)
+        try expect(modeSwitchStore.credentialStorageMode == .keychain, "客户选择钥匙串后必须切换成功")
+        try expect(switchLocalVault.isEmpty, "切换钥匙串后必须清理本地文件中的对应凭据")
+        try expect(
+            storageAccounts.allSatisfy {
+                switchKeychainVault.credential(for: $0.id) == AccountCredentialPayload(account: $0)
+            },
+            "切换钥匙串必须一次迁移全部账号"
+        )
+        try modeSwitchStore.setCredentialStorageMode(.localFile, payload: storagePayload)
+        try expect(modeSwitchStore.credentialStorageMode == .localFile, "客户必须能切回本地文件")
+        try expect(switchKeychainVault.isEmpty, "切回本地文件后必须清理钥匙串对应记录")
+        try expect(
+            storageAccounts.allSatisfy {
+                switchLocalVault.credential(for: $0.id) == AccountCredentialPayload(account: $0)
+            },
+            "切回本地文件必须保留全部账号凭据"
+        )
+
+        let failedSwitchRoot = temporaryRoot.appendingPathComponent("failed-switch", isDirectory: true)
+        let rollbackLocalVault = TestCredentialVault()
+        let rollbackKeychainVault = TestCredentialVault()
+        let failedSwitchStore = try ConfigStore(
+            appSupportDirectory: failedSwitchRoot,
+            credentialVault: rollbackLocalVault,
+            keychainCredentialVault: rollbackKeychainVault
+        )
+        try failedSwitchStore.saveAccountState(storagePayload)
+        rollbackKeychainVault.failOnSaveAccountID = storageAccounts[1].id
+        var modeSwitchFailed = false
+        do {
+            try failedSwitchStore.setCredentialStorageMode(.keychain, payload: storagePayload)
+        } catch {
+            modeSwitchFailed = true
+        }
+        try expect(modeSwitchFailed, "目标存储写入失败时整批切换必须失败")
+        try expect(failedSwitchStore.credentialStorageMode == .localFile, "切换失败必须保持原存储模式")
+        try expect(
+            storageAccounts.allSatisfy {
+                rollbackLocalVault.credential(for: $0.id) == AccountCredentialPayload(account: $0)
+            },
+            "切换失败必须保留原存储中的全部凭据"
+        )
+        try expect(rollbackKeychainVault.isEmpty, "切换失败必须清理目标存储中的半成品")
+
         let testVault = TestCredentialVault()
         let migrationStore = try ConfigStore(appSupportDirectory: temporaryRoot, credentialVault: testVault)
         let legacySecret = "legacy-refresh-token-" + String(repeating: "z", count: 48)
@@ -441,10 +603,14 @@ struct NativeMailReaderLogicTests {
         let stagedCredentialAfterRollback = try testVault.loadCredentials(accountID: stagedSaveAccount.id)
         try expect(
             stagedCredentialAfterRollback == nil,
-            "回滚必须删除本次事务中新写入但原先不存在的 Keychain 凭据"
+            "回滚必须删除本次事务中新写入但原先不存在的凭据"
         )
 
         let batchAccounts = Array(defaultMerge.accounts.prefix(4))
+        try expect(
+            AccountBatchRunner.defaultMaximumConcurrent == 5,
+            "批量任务默认并发上限必须提升到 5"
+        )
         let failedBatchAccount = batchAccounts[1]
         let batchResults = await AccountBatchRunner.run(
             accounts: batchAccounts,
@@ -575,12 +741,32 @@ private final class WorkflowStepRecorder {
 private final class TestCredentialVault: AccountCredentialVault {
     private var values: [String: AccountCredentialPayload] = [:]
     var failOnSaveAccountID: String?
+    private(set) var singleLoadCallCount = 0
+    private(set) var bulkLoadCallCount = 0
+    private(set) var saveCallCount = 0
+    private(set) var deleteCallCount = 0
 
-    func loadCredentials(accountID: String) throws -> AccountCredentialPayload? {
+    var isEmpty: Bool { values.isEmpty }
+
+    var totalOperationCount: Int {
+        singleLoadCallCount + bulkLoadCallCount + saveCallCount + deleteCallCount
+    }
+
+    func seed(_ credentials: AccountCredentialPayload, accountID: String) {
+        values[accountID] = credentials
+    }
+
+    func credential(for accountID: String) -> AccountCredentialPayload? {
         values[accountID]
     }
 
+    func loadCredentials(accountID: String) throws -> AccountCredentialPayload? {
+        singleLoadCallCount += 1
+        return values[accountID]
+    }
+
     func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws {
+        saveCallCount += 1
         if accountID == failOnSaveAccountID {
             throw SyntheticBatchError(message: "synthetic vault failure")
         }
@@ -588,7 +774,26 @@ private final class TestCredentialVault: AccountCredentialVault {
     }
 
     func deleteCredentials(accountID: String) throws {
+        deleteCallCount += 1
         values.removeValue(forKey: accountID)
+    }
+
+    func loadCredentials(accountIDs: Set<String>) throws -> [String: AccountCredentialPayload] {
+        bulkLoadCallCount += 1
+        return values.filter { accountIDs.contains($0.key) }
+    }
+
+    func replaceCredentials(
+        _ credentials: [String: AccountCredentialPayload],
+        accountIDs: Set<String>
+    ) throws {
+        for accountID in accountIDs.sorted() {
+            if let value = credentials[accountID], !value.isEmpty {
+                try saveCredentials(value, accountID: accountID)
+            } else {
+                try deleteCredentials(accountID: accountID)
+            }
+        }
     }
 }
 

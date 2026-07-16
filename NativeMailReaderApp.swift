@@ -288,6 +288,20 @@ struct MailAccountStorePayload: Codable, Sendable {
     var accounts: [MailAccountProfile]
 }
 
+enum CredentialStorageMode: String, CaseIterable, Identifiable, Sendable {
+    case localFile = "local-file"
+    case keychain
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .localFile: return "本地文件"
+        case .keychain: return "钥匙串"
+        }
+    }
+}
+
 struct MailMessage: Identifiable, Hashable, Sendable {
     let id: String
     let receivedDateTime: String
@@ -394,6 +408,84 @@ struct DeviceAuthorizationResponse: Decodable, Sendable {
 struct MicrosoftSignInPrompt: Equatable, Sendable {
     let userCode: String
     let verificationURL: URL
+}
+
+@MainActor
+final class MicrosoftSignInFloatingPanelController {
+    private let panelSize = NSSize(width: 420, height: 196)
+    private var panel: NSPanel?
+    private var hostingView: NSHostingView<MicrosoftSignInFloatingPanelView>?
+
+    func show(
+        prompt: MicrosoftSignInPrompt,
+        copyCode: @escaping () -> Void,
+        reopenPage: @escaping () -> Void,
+        cancel: @escaping () -> Void
+    ) {
+        let rootView = MicrosoftSignInFloatingPanelView(
+            prompt: prompt,
+            copyCode: copyCode,
+            reopenPage: reopenPage,
+            cancel: cancel
+        )
+        let hostingView: NSHostingView<MicrosoftSignInFloatingPanelView>
+        if let existing = self.hostingView {
+            existing.rootView = rootView
+            hostingView = existing
+        } else {
+            let created = NSHostingView(rootView: rootView)
+            self.hostingView = created
+            hostingView = created
+        }
+
+        let panel = self.panel ?? makePanel()
+        panel.contentView = hostingView
+        panel.setContentSize(panelSize)
+        position(panel)
+        panel.orderFrontRegardless()
+    }
+
+    func close() {
+        panel?.close()
+        panel = nil
+        hostingView = nil
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: panelSize),
+            styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.worksWhenModal = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.animationBehavior = .utilityWindow
+        panel.isMovableByWindowBackground = true
+        panel.isExcludedFromWindowsMenu = true
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        self.panel = panel
+        return panel
+    }
+
+    private func position(_ panel: NSPanel) {
+        guard let screen = NSApp.keyWindow?.screen ?? NSScreen.main else {
+            return
+        }
+        let visibleFrame = screen.visibleFrame
+        panel.setFrameOrigin(NSPoint(
+            x: visibleFrame.maxX - panelSize.width - 24,
+            y: visibleFrame.maxY - panelSize.height - 24
+        ))
+    }
 }
 
 private struct OAuthErrorResponse: Decodable, Sendable {
@@ -698,11 +790,42 @@ protocol AccountCredentialVault: AnyObject {
     func loadCredentials(accountID: String) throws -> AccountCredentialPayload?
     func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws
     func deleteCredentials(accountID: String) throws
+    func loadCredentials(accountIDs: Set<String>) throws -> [String: AccountCredentialPayload]
+    func replaceCredentials(
+        _ credentials: [String: AccountCredentialPayload],
+        accountIDs: Set<String>
+    ) throws
+}
+
+extension AccountCredentialVault {
+    func loadCredentials(accountIDs: Set<String>) throws -> [String: AccountCredentialPayload] {
+        var values: [String: AccountCredentialPayload] = [:]
+        for accountID in accountIDs.sorted() {
+            if let credentials = try loadCredentials(accountID: accountID) {
+                values[accountID] = credentials
+            }
+        }
+        return values
+    }
+
+    func replaceCredentials(
+        _ credentials: [String: AccountCredentialPayload],
+        accountIDs: Set<String>
+    ) throws {
+        for accountID in accountIDs.sorted() {
+            if let value = credentials[accountID], !value.isEmpty {
+                try saveCredentials(value, accountID: accountID)
+            } else {
+                try deleteCredentials(accountID: accountID)
+            }
+        }
+    }
 }
 
 enum AccountCredentialVaultError: LocalizedError {
     case keychain(OSStatus)
     case invalidData
+    case localFile(String)
 
     var errorDescription: String? {
         switch self {
@@ -710,7 +833,98 @@ enum AccountCredentialVaultError: LocalizedError {
             let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
             return "无法访问 macOS 钥匙串：\(message)"
         case .invalidData:
-            return "macOS 钥匙串中的账号凭据格式无效"
+            return "账号凭据格式无效"
+        case .localFile(let message):
+            return "无法访问本地凭据文件：\(message)"
+        }
+    }
+}
+
+final class FileAccountCredentialVault: AccountCredentialVault {
+    private static let maximumFileSize = 64 * 1_024 * 1_024
+    let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    func loadCredentials(accountID: String) throws -> AccountCredentialPayload? {
+        try loadAll()[accountID]
+    }
+
+    func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws {
+        var values = try loadAll()
+        if credentials.isEmpty {
+            values.removeValue(forKey: accountID)
+        } else {
+            values[accountID] = credentials
+        }
+        try writeAll(values)
+    }
+
+    func deleteCredentials(accountID: String) throws {
+        var values = try loadAll()
+        guard values.removeValue(forKey: accountID) != nil else {
+            return
+        }
+        try writeAll(values)
+    }
+
+    func loadCredentials(accountIDs: Set<String>) throws -> [String: AccountCredentialPayload] {
+        let values = try loadAll()
+        return values.filter { accountIDs.contains($0.key) }
+    }
+
+    func replaceCredentials(
+        _ credentials: [String: AccountCredentialPayload],
+        accountIDs: Set<String>
+    ) throws {
+        var values = try loadAll()
+        for accountID in accountIDs {
+            if let value = credentials[accountID], !value.isEmpty {
+                values[accountID] = value
+            } else {
+                values.removeValue(forKey: accountID)
+            }
+        }
+        try writeAll(values)
+    }
+
+    private func loadAll() throws -> [String: AccountCredentialPayload] {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return [:]
+        }
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            if let size = attributes[.size] as? NSNumber,
+               size.intValue > Self.maximumFileSize {
+                throw AccountCredentialVaultError.localFile("文件超过 64 MB 限制")
+            }
+            let data = try Data(contentsOf: fileURL)
+            return try JSONDecoder().decode([String: AccountCredentialPayload].self, from: data)
+        } catch let error as AccountCredentialVaultError {
+            throw error
+        } catch {
+            throw AccountCredentialVaultError.localFile("内容损坏或无法读取")
+        }
+    }
+
+    private func writeAll(_ values: [String: AccountCredentialPayload]) throws {
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(values)
+            try data.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: fileURL.path
+            )
+        } catch {
+            throw AccountCredentialVaultError.localFile("写入失败")
         }
     }
 }
@@ -774,6 +988,127 @@ final class KeychainAccountCredentialVault: AccountCredentialVault {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: accountID
+        ]
+    }
+}
+
+final class BundledKeychainAccountCredentialVault: AccountCredentialVault {
+    private static let maximumBundleSize = 64 * 1_024 * 1_024
+    private let service: String
+    private let bundleAccount: String
+
+    init(
+        service: String = "com.evans.microsoft-mail-reader.native.credentials.bundle",
+        bundleAccount: String = "all-accounts-v1"
+    ) {
+        self.service = service
+        self.bundleAccount = bundleAccount
+    }
+
+    func loadCredentials(accountID: String) throws -> AccountCredentialPayload? {
+        try loadAll()[accountID]
+    }
+
+    func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws {
+        var values = try loadAll()
+        if credentials.isEmpty {
+            values.removeValue(forKey: accountID)
+        } else {
+            values[accountID] = credentials
+        }
+        try writeAll(values)
+    }
+
+    func deleteCredentials(accountID: String) throws {
+        var values = try loadAll()
+        guard values.removeValue(forKey: accountID) != nil else {
+            return
+        }
+        try writeAll(values)
+    }
+
+    func loadCredentials(accountIDs: Set<String>) throws -> [String: AccountCredentialPayload] {
+        let values = try loadAll()
+        return values.filter { accountIDs.contains($0.key) }
+    }
+
+    func replaceCredentials(
+        _ credentials: [String: AccountCredentialPayload],
+        accountIDs: Set<String>
+    ) throws {
+        var values = try loadAll()
+        for accountID in accountIDs {
+            if let value = credentials[accountID], !value.isEmpty {
+                values[accountID] = value
+            } else {
+                values.removeValue(forKey: accountID)
+            }
+        }
+        try writeAll(values)
+    }
+
+    private func loadAll() throws -> [String: AccountCredentialPayload] {
+        var query = baseQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return [:]
+        }
+        guard status == errSecSuccess else {
+            throw AccountCredentialVaultError.keychain(status)
+        }
+        guard let data = result as? Data,
+              data.count <= Self.maximumBundleSize,
+              let values = try? JSONDecoder().decode(
+                [String: AccountCredentialPayload].self,
+                from: data
+              ) else {
+            throw AccountCredentialVaultError.invalidData
+        }
+        return values
+    }
+
+    private func writeAll(_ values: [String: AccountCredentialPayload]) throws {
+        let query = baseQuery()
+        if values.isEmpty {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw AccountCredentialVaultError.keychain(status)
+            }
+            return
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(values)
+        guard data.count <= Self.maximumBundleSize else {
+            throw AccountCredentialVaultError.invalidData
+        }
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw AccountCredentialVaultError.keychain(updateStatus)
+        }
+
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw AccountCredentialVaultError.keychain(addStatus)
+        }
+    }
+
+    private func baseQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: bundleAccount
         ]
     }
 }
@@ -1121,9 +1456,11 @@ private struct IndexedAccountBatchResult<Value: Sendable>: Sendable {
 }
 
 struct AccountBatchRunner {
+    static let defaultMaximumConcurrent = 5
+
     static func run<Value: Sendable>(
         accounts: [MailAccountProfile],
-        maximumConcurrent: Int = 3,
+        maximumConcurrent: Int = defaultMaximumConcurrent,
         onCompletion: @escaping @Sendable (String) -> Void = { _ in },
         operation: @escaping @Sendable (MailAccountProfile) async throws -> Value
     ) async -> [AccountBatchExecutionResult<Value>] {
@@ -1592,11 +1929,19 @@ final class ConfigStore {
     let envFile: URL
     let cacheFile: URL
     let accountsFile: URL
-    private let credentialVault: any AccountCredentialVault
+    let credentialsFile: URL
+    let credentialStorageModeFile: URL
+    private let localCredentialVault: any AccountCredentialVault
+    private let keychainCredentialVault: any AccountCredentialVault
+    private let legacyKeychainCredentialVault: any AccountCredentialVault
+    private var credentialVault: any AccountCredentialVault
+    private(set) var credentialStorageMode: CredentialStorageMode
 
     init(
         appSupportDirectory overrideDirectory: URL? = nil,
-        credentialVault: (any AccountCredentialVault)? = nil
+        credentialVault: (any AccountCredentialVault)? = nil,
+        keychainCredentialVault: (any AccountCredentialVault)? = nil,
+        legacyKeychainCredentialVault: (any AccountCredentialVault)? = nil
     ) throws {
         if let overrideDirectory {
             appSupportDirectory = overrideDirectory
@@ -1612,7 +1957,17 @@ final class ConfigStore {
         envFile = appSupportDirectory.appendingPathComponent(".env")
         cacheFile = appSupportDirectory.appendingPathComponent(".ms-mail-token-cache.json")
         accountsFile = appSupportDirectory.appendingPathComponent(".mail-accounts.json")
-        self.credentialVault = credentialVault ?? KeychainAccountCredentialVault()
+        credentialsFile = appSupportDirectory.appendingPathComponent(".mail-account-credentials.json")
+        credentialStorageModeFile = appSupportDirectory.appendingPathComponent(".credential-storage-mode")
+        let localVault = credentialVault ?? FileAccountCredentialVault(fileURL: credentialsFile)
+        let keychainVault = keychainCredentialVault ?? BundledKeychainAccountCredentialVault()
+        let legacyKeychainVault = legacyKeychainCredentialVault ?? KeychainAccountCredentialVault()
+        let storedMode = Self.readCredentialStorageMode(from: credentialStorageModeFile) ?? .localFile
+        localCredentialVault = localVault
+        self.keychainCredentialVault = keychainVault
+        self.legacyKeychainCredentialVault = legacyKeychainVault
+        credentialStorageMode = storedMode
+        self.credentialVault = storedMode == .localFile ? localVault : keychainVault
     }
 
     func ensureFiles() throws {
@@ -1685,22 +2040,31 @@ final class ConfigStore {
             let data = try Data(contentsOf: accountsFile)
             var payload = try JSONDecoder().decode(MailAccountStorePayload.self, from: data)
             try validateAccountMetadata(payload)
-            var migratedLegacySecrets = false
+            if !FileManager.default.fileExists(atPath: credentialStorageModeFile.path) {
+                return try migrateLegacyKeychainCredentials(payload, originalMetadataData: data)
+            }
+
+            let accountIDs = Set(payload.accounts.map(\.id))
+            let storedCredentials = try credentialVault.loadCredentials(accountIDs: accountIDs)
+            var hydratedCredentials: [String: AccountCredentialPayload] = [:]
+            var migratedInlineSecrets = false
             for index in payload.accounts.indices {
                 let account = payload.accounts[index]
                 let inlineCredentials = AccountCredentialPayload(account: account)
-                let storedCredentials = try credentialVault.loadCredentials(accountID: account.id) ?? .empty
-                let credentials = storedCredentials.mergingNonEmpty(inlineCredentials)
+                let credentials = (storedCredentials[account.id] ?? .empty).mergingNonEmpty(inlineCredentials)
                 if !inlineCredentials.isEmpty {
-                    try saveCredentials(credentials, accountID: account.id)
-                    migratedLegacySecrets = true
+                    migratedInlineSecrets = true
+                }
+                if !credentials.isEmpty {
+                    hydratedCredentials[account.id] = credentials
                 }
                 payload.accounts[index] = credentials.applying(to: account)
             }
-            if migratedLegacySecrets {
+            if migratedInlineSecrets {
+                try credentialVault.replaceCredentials(hydratedCredentials, accountIDs: accountIDs)
                 try writeAccountMetadata(payload)
             }
-            if migratedLegacySecrets || legacyCredentialFilesNeedRetirement() {
+            if migratedInlineSecrets || legacyCredentialFilesNeedRetirement() {
                 try retireLegacyCredentialFiles(using: payload.accounts.first)
             }
             return payload
@@ -1716,40 +2080,68 @@ final class ConfigStore {
     func saveAccountState(_ payload: MailAccountStorePayload) throws {
         try validateAccountMetadata(payload)
         try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
-        let previousFileData = try? Data(contentsOf: accountsFile)
+        let previousFileData = try existingFileData(at: accountsFile)
+        let previousModeFileData = try existingFileData(at: credentialStorageModeFile)
         let previousPayload = previousFileData.flatMap {
             try? JSONDecoder().decode(MailAccountStorePayload.self, from: $0)
         }
         let previousIDs = Set(previousPayload?.accounts.map(\.id) ?? [])
         let nextIDs = Set(payload.accounts.map(\.id))
         let allIDs = previousIDs.union(nextIDs)
-        var credentialSnapshot: [String: AccountCredentialPayload?] = [:]
-        for id in allIDs {
-            credentialSnapshot[id] = try credentialVault.loadCredentials(accountID: id)
-        }
+        let credentialSnapshot = try credentialVault.loadCredentials(accountIDs: allIDs)
+        let nextCredentials = credentialsByAccountID(payload.accounts)
 
         do {
-            for account in payload.accounts {
-                try saveCredentials(AccountCredentialPayload(account: account), accountID: account.id)
-            }
+            try credentialVault.replaceCredentials(nextCredentials, accountIDs: allIDs)
             try writeAccountMetadata(payload)
-            for removedID in previousIDs.subtracting(nextIDs) {
-                try credentialVault.deleteCredentials(accountID: removedID)
-            }
+            try writeCredentialStorageMode(credentialStorageMode)
         } catch {
-            for (id, credentials) in credentialSnapshot {
-                if let credentials {
-                    try? credentialVault.saveCredentials(credentials, accountID: id)
-                } else {
-                    try? credentialVault.deleteCredentials(accountID: id)
-                }
+            try? credentialVault.replaceCredentials(credentialSnapshot, accountIDs: allIDs)
+            restoreFile(at: accountsFile, data: previousFileData)
+            restoreFile(at: credentialStorageModeFile, data: previousModeFileData)
+            throw error
+        }
+    }
+
+    func setCredentialStorageMode(
+        _ mode: CredentialStorageMode,
+        payload: MailAccountStorePayload
+    ) throws {
+        try validateAccountMetadata(payload)
+        guard mode != credentialStorageMode else {
+            return
+        }
+
+        let accountIDs = Set(payload.accounts.map(\.id))
+        let sourceVault = vault(for: credentialStorageMode)
+        let targetVault = vault(for: mode)
+        let sourceSnapshot = try sourceVault.loadCredentials(accountIDs: accountIDs)
+        let targetSnapshot = try targetVault.loadCredentials(accountIDs: accountIDs)
+        let payloadCredentials = credentialsByAccountID(payload.accounts)
+        var migratedCredentials: [String: AccountCredentialPayload] = [:]
+        for accountID in accountIDs {
+            let merged = (sourceSnapshot[accountID] ?? .empty)
+                .mergingNonEmpty(payloadCredentials[accountID] ?? .empty)
+            if !merged.isEmpty {
+                migratedCredentials[accountID] = merged
             }
-            if let previousFileData {
-                try? previousFileData.write(to: accountsFile, options: .atomic)
-                try? setPrivatePermissions(accountsFile)
-            } else {
-                try? FileManager.default.removeItem(at: accountsFile)
+        }
+        let previousModeFileData = try existingFileData(at: credentialStorageModeFile)
+
+        do {
+            try targetVault.replaceCredentials(migratedCredentials, accountIDs: accountIDs)
+            let verification = try targetVault.loadCredentials(accountIDs: accountIDs)
+            guard verification == migratedCredentials else {
+                throw AccountCredentialVaultError.invalidData
             }
+            try sourceVault.replaceCredentials([:], accountIDs: accountIDs)
+            try writeCredentialStorageMode(mode)
+            credentialStorageMode = mode
+            credentialVault = targetVault
+        } catch {
+            try? sourceVault.replaceCredentials(sourceSnapshot, accountIDs: accountIDs)
+            try? targetVault.replaceCredentials(targetSnapshot, accountIDs: accountIDs)
+            restoreFile(at: credentialStorageModeFile, data: previousModeFileData)
             throw error
         }
     }
@@ -1759,11 +2151,113 @@ final class ConfigStore {
         try retireLegacyCredentialFiles(using: state?.accounts.first)
     }
 
-    private func saveCredentials(_ credentials: AccountCredentialPayload, accountID: String) throws {
-        if credentials.isEmpty {
-            try credentialVault.deleteCredentials(accountID: accountID)
-        } else {
-            try credentialVault.saveCredentials(credentials, accountID: accountID)
+    private func migrateLegacyKeychainCredentials(
+        _ originalPayload: MailAccountStorePayload,
+        originalMetadataData: Data
+    ) throws -> MailAccountStorePayload {
+        var payload = originalPayload
+        let accountIDs = Set(payload.accounts.map(\.id))
+        let localSnapshot = try localCredentialVault.loadCredentials(accountIDs: accountIDs)
+        let needsLegacyKeychainLookup = payload.accounts.contains { account in
+            (localSnapshot[account.id] ?? .empty)
+                .mergingNonEmpty(AccountCredentialPayload(account: account))
+                .isEmpty
+        }
+        let keychainSnapshot = needsLegacyKeychainLookup
+            ? try legacyKeychainCredentialVault.loadCredentials(accountIDs: accountIDs)
+            : [:]
+        var migratedCredentials: [String: AccountCredentialPayload] = [:]
+        for account in payload.accounts {
+            let credentials = (keychainSnapshot[account.id] ?? .empty)
+                .mergingNonEmpty(localSnapshot[account.id] ?? .empty)
+                .mergingNonEmpty(AccountCredentialPayload(account: account))
+            if !credentials.isEmpty {
+                migratedCredentials[account.id] = credentials
+            }
+        }
+
+        let previousModeFileData = try existingFileData(at: credentialStorageModeFile)
+        do {
+            try localCredentialVault.replaceCredentials(migratedCredentials, accountIDs: accountIDs)
+            let verification = try localCredentialVault.loadCredentials(accountIDs: accountIDs)
+            guard verification == migratedCredentials else {
+                throw AccountCredentialVaultError.localFile("迁移校验失败")
+            }
+            for index in payload.accounts.indices {
+                let account = payload.accounts[index]
+                payload.accounts[index] = (migratedCredentials[account.id] ?? .empty).applying(to: account)
+            }
+            try writeAccountMetadata(payload)
+            try legacyKeychainCredentialVault.replaceCredentials(
+                [:],
+                accountIDs: Set(keychainSnapshot.keys)
+            )
+            try writeCredentialStorageMode(.localFile)
+        } catch {
+            try? localCredentialVault.replaceCredentials(localSnapshot, accountIDs: accountIDs)
+            try? legacyKeychainCredentialVault.replaceCredentials(
+                keychainSnapshot,
+                accountIDs: Set(keychainSnapshot.keys)
+            )
+            restoreFile(at: accountsFile, data: originalMetadataData)
+            restoreFile(at: credentialStorageModeFile, data: previousModeFileData)
+            throw error
+        }
+
+        if legacyCredentialFilesNeedRetirement() {
+            try retireLegacyCredentialFiles(using: payload.accounts.first)
+        }
+        return payload
+    }
+
+    private func vault(for mode: CredentialStorageMode) -> any AccountCredentialVault {
+        mode == .localFile ? localCredentialVault : keychainCredentialVault
+    }
+
+    private func credentialsByAccountID(
+        _ accounts: [MailAccountProfile]
+    ) -> [String: AccountCredentialPayload] {
+        var values: [String: AccountCredentialPayload] = [:]
+        for account in accounts {
+            let credentials = AccountCredentialPayload(account: account)
+            if !credentials.isEmpty {
+                values[account.id] = credentials
+            }
+        }
+        return values
+    }
+
+    private static func readCredentialStorageMode(from url: URL) -> CredentialStorageMode? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+        return CredentialStorageMode(
+            rawValue: text.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private func writeCredentialStorageMode(_ mode: CredentialStorageMode) throws {
+        try "\(mode.rawValue)\n".write(
+            to: credentialStorageModeFile,
+            atomically: true,
+            encoding: .utf8
+        )
+        try setPrivatePermissions(credentialStorageModeFile)
+    }
+
+    private func existingFileData(at url: URL) throws -> Data? {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private func restoreFile(at url: URL, data: Data?) {
+        if let data {
+            try? data.write(to: url, options: .atomic)
+            try? setPrivatePermissions(url)
+        } else if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -3087,10 +3581,13 @@ final class MailViewModel: ObservableObject {
     @Published private(set) var accountBatchCompleted = 0
     @Published private(set) var accountBatchTotal = 0
     @Published private(set) var accountBatchPurpose: AccountBatchPurpose?
+    @Published private(set) var credentialStorageMode: CredentialStorageMode = .localFile
+    @Published private(set) var isCredentialStorageMigrating = false
 
     let store: ConfigStore
     private var graphAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
+    private let microsoftSignInPanelController = MicrosoftSignInFloatingPanelController()
     private var microsoftSignInTask: Task<Void, Never>?
     private var accountBatchTask: Task<Void, Never>?
     private var microsoftSignInID: UUID?
@@ -3100,6 +3597,7 @@ final class MailViewModel: ObservableObject {
     init() {
         do {
             store = try ConfigStore()
+            credentialStorageMode = store.credentialStorageMode
             try store.ensureFiles()
             loadStoredValues()
         } catch {
@@ -3162,6 +3660,7 @@ final class MailViewModel: ObservableObject {
     func loadStoredValues() {
         do {
             let state = try store.loadAccountState()
+            credentialStorageMode = store.credentialStorageMode
             accounts = state.accounts.isEmpty ? [blankAccount(name: "默认账号")] : state.accounts
             let preferredID = state.selectedAccountID.flatMap { id in
                 accounts.contains { $0.id == id } ? id : nil
@@ -3174,6 +3673,35 @@ final class MailViewModel: ObservableObject {
             statusText = "账号配置: \(store.accountsFile.path)"
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func setCredentialStorageMode(_ mode: CredentialStorageMode) {
+        guard mode != credentialStorageMode else {
+            return
+        }
+        guard !isBusy, !isAccountBatchRunning, !isMicrosoftSignInActive else {
+            errorMessage = "请等待当前读取、批量任务或 Microsoft 授权完成后再切换凭据存储"
+            return
+        }
+
+        isCredentialStorageMigrating = true
+        defer { isCredentialStorageMigrating = false }
+        do {
+            try store.setCredentialStorageMode(
+                mode,
+                payload: MailAccountStorePayload(
+                    selectedAccountID: selectedAccountID,
+                    accounts: accounts
+                )
+            )
+            credentialStorageMode = mode
+            errorMessage = nil
+            statusText = "全部账号凭据已迁移到\(mode.label)"
+        } catch {
+            credentialStorageMode = store.credentialStorageMode
+            errorMessage = error.localizedDescription
+            statusText = "凭据存储未更改"
         }
     }
 
@@ -3505,7 +4033,7 @@ final class MailViewModel: ObservableObject {
             guard let self else { return }
             let results = await AccountBatchRunner.run(
                 accounts: targets,
-                maximumConcurrent: 3,
+                maximumConcurrent: AccountBatchRunner.defaultMaximumConcurrent,
                 onCompletion: { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self, self.isAccountBatchRunning else { return }
@@ -3647,6 +4175,7 @@ final class MailViewModel: ObservableObject {
         isBusy = true
         isMicrosoftSignInActive = true
         errorMessage = nil
+        microsoftSignInPanelController.close()
         microsoftSignInPrompt = nil
         statusText = "正在向 Microsoft 申请登录验证码..."
         let authorizationScope = MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: cleanScope)
@@ -3672,11 +4201,18 @@ final class MailViewModel: ObservableObject {
                     throw MailReaderError.api("Microsoft 返回了不可信的登录地址")
                 }
 
-                self.microsoftSignInPrompt = MicrosoftSignInPrompt(
+                let prompt = MicrosoftSignInPrompt(
                     userCode: authorization.userCode,
                     verificationURL: verificationURL
                 )
+                self.microsoftSignInPrompt = prompt
                 self.copyMicrosoftSignInCode()
+                self.microsoftSignInPanelController.show(
+                    prompt: prompt,
+                    copyCode: { [weak self] in self?.copyMicrosoftSignInCode() },
+                    reopenPage: { [weak self] in self?.reopenMicrosoftSignInPage() },
+                    cancel: { [weak self] in self?.cancelMicrosoftSignIn() }
+                )
                 let opened = NSWorkspace.shared.open(verificationURL)
                 if opened {
                     self.statusText = "登录验证码已复制；请在网页代码框按 ⌘V"
@@ -3742,8 +4278,7 @@ final class MailViewModel: ObservableObject {
 
                 let outcome = (messages: loadedMessages, timingDetail: "")
                 self.replaceMessages(with: loadedMessages)
-                self.clearMicrosoftSignInCodeFromPasteboard()
-                self.microsoftSignInPrompt = nil
+                self.dismissMicrosoftSignInPrompt()
                 self.isAutomaticRefreshBlocked = false
                 self.statusText = self.messageLoadStatus(
                     outcome,
@@ -3752,14 +4287,12 @@ final class MailViewModel: ObservableObject {
                 )
             } catch is CancellationError {
                 if self.microsoftSignInID == signInID {
-                    self.clearMicrosoftSignInCodeFromPasteboard()
-                    self.microsoftSignInPrompt = nil
+                    self.dismissMicrosoftSignInPrompt()
                     self.statusText = "已取消 Microsoft 登录"
                 }
             } catch {
                 if self.microsoftSignInID == signInID {
-                    self.clearMicrosoftSignInCodeFromPasteboard()
-                    self.microsoftSignInPrompt = nil
+                    self.dismissMicrosoftSignInPrompt()
                     self.errorMessage = error.localizedDescription
                     self.isAutomaticRefreshBlocked = true
                     self.statusText = "Microsoft 登录未完成；请检查 Client ID 或重新尝试"
@@ -3782,8 +4315,7 @@ final class MailViewModel: ObservableObject {
         microsoftSignInTask?.cancel()
         microsoftSignInTask = nil
         microsoftSignInID = nil
-        clearMicrosoftSignInCodeFromPasteboard()
-        microsoftSignInPrompt = nil
+        dismissMicrosoftSignInPrompt()
         isBusy = false
         isMicrosoftSignInActive = false
         statusText = "已取消 Microsoft 登录"
@@ -3803,6 +4335,12 @@ final class MailViewModel: ObservableObject {
             return
         }
         NSPasteboard.general.clearContents()
+    }
+
+    private func dismissMicrosoftSignInPrompt() {
+        clearMicrosoftSignInCodeFromPasteboard()
+        microsoftSignInPrompt = nil
+        microsoftSignInPanelController.close()
     }
 
     func reopenMicrosoftSignInPage() {
@@ -4829,6 +5367,7 @@ struct SidebarView: View {
         .sheet(isPresented: $showAccountManager) {
             AccountManagerView()
                 .environmentObject(model)
+                .presentationSizing(.fitted)
         }
     }
 
@@ -4896,6 +5435,13 @@ struct AccountManagerView: View {
         model.managedAccountSelection.intersection(Set(model.accounts.map(\.id))).count
     }
 
+    private var credentialStorageSelection: Binding<CredentialStorageMode> {
+        Binding(
+            get: { model.credentialStorageMode },
+            set: { model.setCredentialStorageMode($0) }
+        )
+    }
+
     private var reauthorizationAccountID: String? {
         guard selectedCount == 1,
               let id = model.managedAccountSelection.first,
@@ -4948,9 +5494,32 @@ struct AccountManagerView: View {
                     }
                     .disabled(model.managedAccountSelection.isEmpty || model.isAccountBatchRunning)
                     Spacer()
+                    if model.isCredentialStorageMigrating {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text("凭据存储")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("凭据存储", selection: credentialStorageSelection) {
+                        ForEach(CredentialStorageMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                    .disabled(
+                        model.isBusy
+                            || model.isAccountBatchRunning
+                            || model.isMicrosoftSignInActive
+                            || model.isCredentialStorageMigrating
+                    )
+                    .help("默认使用权限为 0600 的本地文件；只有主动选择钥匙串时才使用 macOS 钥匙串。切换会一次迁移全部账号。")
                 }
             }
             .padding(20)
+            .fixedSize(horizontal: false, vertical: true)
 
             Divider()
 
@@ -5014,6 +5583,8 @@ struct AccountManagerView: View {
                     )
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
 
             Divider()
 
@@ -5099,8 +5670,16 @@ struct AccountManagerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(16)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(minWidth: 980, minHeight: 650)
+        .frame(
+            minWidth: 980,
+            idealWidth: 1_160,
+            maxWidth: 1_400,
+            minHeight: 650,
+            idealHeight: 760,
+            maxHeight: 900
+        )
         .onAppear {
             if model.managedAccountSelection.isEmpty, !model.selectedAccountID.isEmpty {
                 model.managedAccountSelection = [model.selectedAccountID]
@@ -5120,7 +5699,7 @@ struct AccountManagerView: View {
                 }
             }
         } message: {
-            Text("会删除所选账号在本机的配置与 Keychain 凭据；不会删除服务器邮件，也不会注销 Microsoft 账号。")
+            Text("会删除所选账号在本机的配置与当前凭据存储记录；不会删除服务器邮件，也不会注销 Microsoft 账号。")
         }
     }
 }
@@ -5173,7 +5752,7 @@ struct AccountImportView: View {
                     Spacer()
                 }
 
-                Text("密码和 Token 不会显示在预览中；确认后存入 macOS Keychain。文件上限 2 MB、最多 2,000 条记录。")
+                Text("密码和 Token 不会显示在预览中；确认后存入\(model.credentialStorageMode.label)。文件上限 2 MB、最多 2,000 条记录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -5486,6 +6065,54 @@ struct IMAPCredentialFields: View {
                 IMAPPasswordCredentialField()
             }
         }
+    }
+}
+
+struct MicrosoftSignInFloatingPanelView: View {
+    let prompt: MicrosoftSignInPrompt
+    let copyCode: () -> Void
+    let reopenPage: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("Microsoft 登录验证码", systemImage: "key.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.accentColor)
+                Spacer(minLength: 0)
+                Text("已复制")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Text(prompt.userCode)
+                .font(.system(size: 27, weight: .bold, design: .monospaced))
+                .textSelection(.enabled)
+                .privacySensitive()
+                .accessibilityLabel("Microsoft 登录验证码")
+                .accessibilityValue(prompt.userCode)
+            Text("在 Microsoft 网页的“代码”框按 ⌘V，再点“下一步”。这不是邮箱密码。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("复制验证码", action: copyCode)
+                    .acceptsFirstMouse()
+                Button("重新打开网页", action: reopenPage)
+                    .acceptsFirstMouse()
+                Spacer(minLength: 0)
+                Button("取消", role: .cancel, action: cancel)
+                    .acceptsFirstMouse()
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(16)
+        .frame(width: 420, height: 196, alignment: .topLeading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 1)
+        )
     }
 }
 

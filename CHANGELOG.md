@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Made the `0600` local credential file the default and added one global opt-in macOS Keychain switch that transactionally migrates every account into one Keychain bundle.
+- Raised the bounded account batch concurrency from three to five while preserving per-account failure isolation and retry handling.
+- Fixed the account manager's oversized empty footer area on large windows and kept the Microsoft device code visible in a compact nonactivating floating panel above the browser.
+- Signed installed local builds with a stable identity so Keychain access survives later binary updates.
 - Fixed reauthorization clicks being swallowed while another read was active, added immediate one-click progress feedback, and made the copied Microsoft device code prominent with direct paste instructions.
 - Added one-click Microsoft reauthorization for expired accounts, actionable batch failure summaries, and synchronized account health after single-account reads.
 - Fixed Save and validate so a successful validation immediately loads and displays the mailbox, including after first-time Microsoft web authorization.

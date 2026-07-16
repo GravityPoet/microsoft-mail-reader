@@ -23,7 +23,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 - Reads inbox or another IMAP mail folder.
 - Supports unread-only reads, body previews, full text body reads, pagination, and JSON output.
 - Automatically refreshes the native inbox on launch, when the app returns to the foreground, and every 60 seconds while active.
-- Stores native-app passwords and tokens in macOS Keychain; the JSON account file contains metadata only and remains `0600`.
+- Stores native-app passwords and tokens in a `0600` local file by default; macOS Keychain is an optional global choice. The JSON account file contains metadata only.
 
 ## Requirements
 
@@ -68,7 +68,7 @@ Edit `.env`:
 - `MS_SCOPE`: default is `https://graph.microsoft.com/Mail.Read`.
 - `MS_CLIENT_SECRET`: optional; only needed for confidential web apps.
 
-Do not commit `.env` or `.ms-mail-token-cache.json`.
+Do not commit `.env`, `.ms-mail-token-cache.json`, `.mail-accounts.json`, or `.mail-account-credentials.json`.
 
 ## Native macOS App
 
@@ -77,6 +77,13 @@ Build and install:
 ```bash
 ./build_macos_app.sh
 ```
+
+Installed builds use a stable local code-signing identity so the optional
+macOS Keychain mode recognizes later updates as the same app. The one-time
+migration from an older Keychain-only, ad-hoc-signed build can require macOS
+approval while all accounts are moved to the default local file. Set
+`MMR_CODESIGN_IDENTITY` only when an explicit alternate code-signing identity
+is required.
 
 Build without installing to `/Applications`:
 
@@ -102,7 +109,13 @@ The native app stores account metadata in:
 ~/Library/Application Support/Microsoft Mail Reader/.mail-accounts.json
 ```
 
-Passwords, Client Secrets, and Refresh Tokens are stored per account in macOS Keychain. Existing plaintext native-app credentials are migrated on first launch; legacy `.env` credential fields are cleared and the legacy token cache is removed only after Keychain persistence succeeds.
+By default, passwords, Client Secrets, and Refresh Tokens are stored together in:
+
+```text
+~/Library/Application Support/Microsoft Mail Reader/.mail-account-credentials.json
+```
+
+The credentials file is created with `0600` permissions. Account Manager has one global **Credential storage** switch; choosing **Keychain** migrates every account in one transaction and stores them in one app-owned Keychain bundle, while choosing **Local file** moves them back. Existing Keychain-only installations are migrated once to the default local file and the old per-account Keychain records are removed only after the local copy is verified. Existing plaintext native-app credentials are also migrated; legacy `.env` credential fields are cleared and the legacy token cache is removed only after persistence succeeds.
 
 Launch the installed app:
 
@@ -112,14 +125,14 @@ open "/Applications/Microsoft Mail Reader.app"
 
 The native app defaults to automatic routing. OAuth2 accounts reuse the last successful protocol and switch only when Microsoft reports that the required mail permission is unavailable. Password authentication always uses IMAP. An email address is optional for Graph but required before automatic mode can fall back to IMAP.
 
-To manage accounts in bulk, click **Manage** beside the account picker. Import accepts a TXT file or clipboard text and shows only email addresses and classification results before committing. Batch tasks run with bounded concurrency, keep one account failure from stopping the others, and save rotated Refresh Tokens per account. **Delete local records** never changes server mail or the Microsoft account. **Export credentials** is an explicit plaintext export and writes the selected file with `0600` permissions.
+To manage accounts in bulk, click **Manage** beside the account picker. Import accepts a TXT file or clipboard text and shows only email addresses and classification results before committing. Batch tasks run with bounded concurrency, keep one account failure from stopping the others, and save rotated Refresh Tokens per account. Credential storage is selected once for all accounts; it is not configured account by account. **Delete local records** never changes server mail or the Microsoft account. **Export credentials** is an explicit plaintext export and writes the selected file with `0600` permissions.
 
 To add a Microsoft account without manually creating a refresh token:
 
 1. Add a new account in the native app and leave authentication on `OAuth2`. The bundled public Client ID is filled automatically; a different compatible Client ID can be entered in **Advanced Settings**.
 2. If you use a different app registration, enable **Allow public client flows**, add delegated Microsoft Graph `Mail.Read` permission, and replace the Client ID in **Advanced Settings**.
 3. Click **Save and validate**. With no refresh token present, the app copies the short login code and opens Microsoft's official device-login page. If a refresh token is already present, it validates it directly without showing the web sign-in flow. After validation succeeds, the mailbox is loaded and displayed immediately; a second refresh click is not required.
-4. Complete sign-in and consent in the browser. The app validates `Mail.Read`, stores the refresh token in macOS Keychain, switches the account to Graph, and removes any saved IMAP password for that account.
+4. Complete sign-in and consent in the browser. The app validates `Mail.Read`, stores the refresh token in the globally selected credential storage, switches the account to Graph, and removes any saved IMAP password for that account.
 
 The app blocks password authentication before any network request when the IMAP server is an Outlook/Microsoft 365 server. Microsoft disabled Basic Authentication for Outlook.com, so a password that works on the web cannot be used as an IMAP `LOGIN` credential. In this case, **Save and validate** changes the account to OAuth2 and starts web sign-in only if no refresh token is available. Password mode remains available for other IMAP servers that explicitly support it.
 
@@ -163,11 +176,12 @@ By default it listens only on `127.0.0.1` and protects `/api/*` endpoints with a
 
 - Never share refresh tokens, access tokens, `.env`, or `.ms-mail-token-cache.json`.
 - The native `.mail-accounts.json` contains account metadata but no passwords, Client Secrets, or Refresh Tokens. Email addresses may still be present, so treat it as private.
+- The default `.mail-account-credentials.json` contains plaintext account credentials protected by macOS user permissions (`0600`). Do not share or commit it. Customers who prefer macOS Keychain can select it once in Account Manager for all accounts.
 - Explicit credential exports contain plaintext passwords and Refresh Tokens. Store or transmit them only through a trusted channel; exported files are created with `0600` permissions.
 - Device login codes and access tokens are kept only in memory. The login code is copied to the clipboard only after the user starts sign-in.
-- Microsoft may return a rotated Refresh Token. The native app replaces the corresponding account's Keychain value; it does not write the rotated token to JSON or logs.
+- Microsoft may return a rotated Refresh Token. The native app replaces the corresponding value in the selected credential storage; it does not write the token to account metadata or logs.
 - Graph mode requests delegated Graph read access. IMAP OAuth2 exchanges the saved refresh token for an access token and authenticates with SASL XOAUTH2; password mode sends the configured password only to the selected IMAP server over SSL/TLS.
-- The native app is ad-hoc signed for local use. Public distribution to other Macs requires Developer ID signing, notarization, and stapling.
+- Installed local builds use a stable self-signed identity; non-installed development builds are ad-hoc signed. Public distribution to other Macs requires Developer ID signing, notarization, and stapling.
 
 ## Development
 
