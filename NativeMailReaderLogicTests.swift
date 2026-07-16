@@ -188,6 +188,34 @@ struct NativeMailReaderLogicTests {
             "必须拒绝伪造的 Microsoft 登录域名"
         )
         try expect(
+            MicrosoftSignInBrowser.allCases.map(\.label) == ["系统默认浏览器", "Chromium", "Chromium 无痕"],
+            "重新授权必须提供默认浏览器、Chromium 和 Chromium 无痕选项"
+        )
+        try expect(
+            MicrosoftBrowserLaunchPolicy.arguments(for: .chromiumIncognito) == ["--incognito"],
+            "Chromium 无痕模式必须传递 --incognito 参数"
+        )
+        try expect(
+            MicrosoftBrowserLaunchPolicy.arguments(for: .chromium).isEmpty,
+            "普通 Chromium 模式不能误传无痕参数"
+        )
+        try expect(
+            MicrosoftBrowserLaunchPolicy.createsNewApplicationInstance(for: .chromiumIncognito),
+            "Chromium 无痕模式必须新开应用实例以避免复用普通窗口"
+        )
+        try expect(
+            !MicrosoftBrowserLaunchPolicy.addsToRecentItems(for: .chromiumIncognito),
+            "Chromium 无痕模式不能把授权页面加入系统最近项目"
+        )
+        let rejectedBrowserURL = await MicrosoftBrowserLauncher.open(
+            URL(string: "https://example.com")!,
+            using: .systemDefault
+        )
+        try expect(
+            !rejectedBrowserURL,
+            "浏览器启动器必须拒绝非 Microsoft 登录地址"
+        )
+        try expect(
             MicrosoftAuthenticationPolicy.pollingDisposition(errorCode: "authorization_pending") == .pending,
             "等待用户完成授权时必须继续轮询"
         )

@@ -75,6 +75,47 @@ enum IMAPAuthenticationMode: String, Codable, CaseIterable, Identifiable, Sendab
     }
 }
 
+enum MicrosoftSignInBrowser: String, Codable, CaseIterable, Identifiable, Sendable {
+    case systemDefault = "system-default"
+    case chromium = "chromium"
+    case chromiumIncognito = "chromium-incognito"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .systemDefault:
+            return "系统默认浏览器"
+        case .chromium:
+            return "Chromium"
+        case .chromiumIncognito:
+            return "Chromium 无痕"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .systemDefault:
+            return "safari"
+        case .chromium:
+            return "globe"
+        case .chromiumIncognito:
+            return "eye.slash"
+        }
+    }
+
+    var unavailableMessage: String {
+        switch self {
+        case .systemDefault:
+            return "仍未能打开 Microsoft 登录网页，请检查默认浏览器后重试"
+        case .chromium:
+            return "未找到 Chromium；请先安装 Chromium，或改选系统默认浏览器"
+        case .chromiumIncognito:
+            return "未能打开 Chromium 无痕；请确认已安装 Chromium，必要时先退出现有 Chromium 后重试"
+        }
+    }
+}
+
 enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable {
     case unknown
     case checking
@@ -419,7 +460,7 @@ final class MicrosoftSignInFloatingPanelController {
     func show(
         prompt: MicrosoftSignInPrompt,
         copyCode: @escaping () -> Void,
-        reopenPage: @escaping () -> Void,
+        reopenPage: @escaping (MicrosoftSignInBrowser) -> Void,
         cancel: @escaping () -> Void
     ) {
         let rootView = MicrosoftSignInFloatingPanelView(
@@ -709,6 +750,76 @@ struct MicrosoftAuthenticationPolicy {
         case .password:
             return !passwordAuthenticationIsSupported(server: server) && !hasRefreshToken
         }
+    }
+}
+
+struct MicrosoftBrowserLaunchPolicy {
+    static let chromiumBundleIdentifier = "org.chromium.Chromium"
+
+    static func arguments(for browser: MicrosoftSignInBrowser) -> [String] {
+        switch browser {
+        case .systemDefault, .chromium:
+            return []
+        case .chromiumIncognito:
+            return ["--incognito"]
+        }
+    }
+
+    static func createsNewApplicationInstance(for browser: MicrosoftSignInBrowser) -> Bool {
+        browser == .chromiumIncognito
+    }
+
+    static func addsToRecentItems(for browser: MicrosoftSignInBrowser) -> Bool {
+        browser != .chromiumIncognito
+    }
+}
+
+struct MicrosoftBrowserLauncher {
+    @MainActor
+    static func open(_ url: URL, using browser: MicrosoftSignInBrowser) async -> Bool {
+        guard MicrosoftAuthenticationPolicy.trustedVerificationURL(url.absoluteString) != nil else {
+            return false
+        }
+
+        switch browser {
+        case .systemDefault:
+            return NSWorkspace.shared.open(url)
+        case .chromium, .chromiumIncognito:
+            guard let applicationURL = chromiumApplicationURL() else {
+                return false
+            }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.addsToRecentItems = MicrosoftBrowserLaunchPolicy.addsToRecentItems(for: browser)
+            configuration.createsNewApplicationInstance = MicrosoftBrowserLaunchPolicy.createsNewApplicationInstance(for: browser)
+            configuration.allowsRunningApplicationSubstitution = false
+            configuration.arguments = MicrosoftBrowserLaunchPolicy.arguments(for: browser)
+            return await withCheckedContinuation { continuation in
+                NSWorkspace.shared.open(
+                    [url],
+                    withApplicationAt: applicationURL,
+                    configuration: configuration
+                ) { _, error in
+                    continuation.resume(returning: error == nil)
+                }
+            }
+        }
+    }
+
+    private static func chromiumApplicationURL() -> URL? {
+        if #available(macOS 12.0, *),
+           let applicationURL = NSWorkspace.shared
+            .urlsForApplications(withBundleIdentifier: MicrosoftBrowserLaunchPolicy.chromiumBundleIdentifier)
+            .first,
+           FileManager.default.fileExists(atPath: applicationURL.path) {
+            return applicationURL
+        }
+
+        let candidates = [
+            URL(fileURLWithPath: "/Applications/Chromium.app"),
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/Chromium.app")
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 }
 
@@ -3576,6 +3687,7 @@ final class MailViewModel: ObservableObject {
     @Published var statusText = ""
     @Published var errorMessage: String?
     @Published var microsoftSignInPrompt: MicrosoftSignInPrompt?
+    @Published var microsoftSignInBrowser: MicrosoftSignInBrowser = .systemDefault
     @Published private(set) var isMicrosoftSignInActive = false
     @Published private(set) var isAccountBatchRunning = false
     @Published private(set) var accountBatchCompleted = 0
@@ -3729,7 +3841,7 @@ final class MailViewModel: ObservableObject {
     }
 
     @discardableResult
-    func reauthorizeManagedAccount(id: String) -> Bool {
+    func reauthorizeManagedAccount(id: String, browser: MicrosoftSignInBrowser? = nil) -> Bool {
         guard let account = accounts.first(where: { $0.id == id }) else {
             errorMessage = "所选账号不存在"
             return false
@@ -3750,7 +3862,7 @@ final class MailViewModel: ObservableObject {
             break
         }
         selectAccount(id: id, refreshIfActive: false)
-        return startMicrosoftSignIn()
+        return startMicrosoftSignIn(browser: browser)
     }
 
     func setReadPreference(_ preference: MailReadPreference) {
@@ -4143,12 +4255,14 @@ final class MailViewModel: ObservableObject {
     }
 
     @discardableResult
-    func startMicrosoftSignIn() -> Bool {
+    func startMicrosoftSignIn(browser: MicrosoftSignInBrowser? = nil) -> Bool {
         guard !isBusy, !isAccountBatchRunning else {
             errorMessage = "当前读取或批量任务尚未结束；完成后即可重新授权"
             statusText = "Microsoft 登录尚未开始"
             return false
         }
+
+        let selectedBrowser = browser ?? microsoftSignInBrowser
 
         reuseOAuthRegistrationIfAvailable()
 
@@ -4171,6 +4285,8 @@ final class MailViewModel: ObservableObject {
             statusText = "Microsoft 登录尚未开始"
             return false
         }
+
+        microsoftSignInBrowser = selectedBrowser
 
         isBusy = true
         isMicrosoftSignInActive = true
@@ -4210,14 +4326,19 @@ final class MailViewModel: ObservableObject {
                 self.microsoftSignInPanelController.show(
                     prompt: prompt,
                     copyCode: { [weak self] in self?.copyMicrosoftSignInCode() },
-                    reopenPage: { [weak self] in self?.reopenMicrosoftSignInPage() },
+                    reopenPage: { [weak self] browser in
+                        self?.reopenMicrosoftSignInPage(using: browser)
+                    },
                     cancel: { [weak self] in self?.cancelMicrosoftSignIn() }
                 )
-                let opened = NSWorkspace.shared.open(verificationURL)
+                let opened = await MicrosoftBrowserLauncher.open(
+                    verificationURL,
+                    using: selectedBrowser
+                )
                 if opened {
-                    self.statusText = "登录验证码已复制；请在网页代码框按 ⌘V"
+                    self.statusText = "登录验证码已复制；已用\(selectedBrowser.label)打开，请在网页代码框按 ⌘V"
                 } else {
-                    self.errorMessage = "未能自动打开 Microsoft 登录网页；请点击“重新打开网页”"
+                    self.errorMessage = selectedBrowser.unavailableMessage
                     self.statusText = "登录验证码已复制；等待打开 Microsoft 登录网页"
                 }
 
@@ -4280,6 +4401,7 @@ final class MailViewModel: ObservableObject {
                 self.replaceMessages(with: loadedMessages)
                 self.dismissMicrosoftSignInPrompt()
                 self.isAutomaticRefreshBlocked = false
+                self.errorMessage = nil
                 self.statusText = self.messageLoadStatus(
                     outcome,
                     startedAt: loadStartedAt,
@@ -4343,15 +4465,24 @@ final class MailViewModel: ObservableObject {
         microsoftSignInPanelController.close()
     }
 
-    func reopenMicrosoftSignInPage() {
+    func reopenMicrosoftSignInPage(using browser: MicrosoftSignInBrowser? = nil) {
         guard let url = microsoftSignInPrompt?.verificationURL else {
             return
         }
-        if NSWorkspace.shared.open(url) {
-            errorMessage = nil
-            statusText = "登录验证码已复制；请在网页代码框按 ⌘V"
-        } else {
-            errorMessage = "仍未能打开 Microsoft 登录网页，请检查默认浏览器后重试"
+        let selectedBrowser = browser ?? microsoftSignInBrowser
+        microsoftSignInBrowser = selectedBrowser
+        Task { @MainActor [weak self] in
+            let opened = await MicrosoftBrowserLauncher.open(url, using: selectedBrowser)
+            guard let self,
+                  self.microsoftSignInPrompt?.verificationURL == url else {
+                return
+            }
+            if opened {
+                self.errorMessage = nil
+                self.statusText = "登录验证码已复制；已用\(selectedBrowser.label)打开，请在网页代码框按 ⌘V"
+            } else {
+                self.errorMessage = selectedBrowser.unavailableMessage
+            }
         }
     }
 
@@ -5239,6 +5370,13 @@ struct SidebarView: View {
                                         .textFieldStyle(.roundedBorder)
                                 }
                                 if model.readPreference == .graph || model.imapAuthenticationMode == .oauth2 {
+                                    Picker("授权打开方式", selection: $model.microsoftSignInBrowser) {
+                                        ForEach(MicrosoftSignInBrowser.allCases) { browser in
+                                            Text(browser.label).tag(browser)
+                                        }
+                                    }
+                                    .pickerStyle(.menu)
+                                    .help("重新授权时可使用系统默认浏览器、Chromium，或 Chromium 无痕窗口")
                                     SecureField("Client Secret（可选）", text: $model.clientSecret)
                                         .textFieldStyle(.roundedBorder)
                                 }
@@ -5452,6 +5590,14 @@ struct AccountManagerView: View {
         return id
     }
 
+    private func reauthorize(using browser: MicrosoftSignInBrowser? = nil) {
+        guard let id = reauthorizationAccountID,
+              model.reauthorizeManagedAccount(id: id, browser: browser) else {
+            return
+        }
+        dismiss()
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
@@ -5621,17 +5767,31 @@ struct AccountManagerView: View {
                     }
                     .disabled(selectedCount != 1 || model.isAccountBatchRunning)
 
-                    Button {
-                        guard let id = reauthorizationAccountID else { return }
-                        if model.reauthorizeManagedAccount(id: id) {
-                            dismiss()
+                    HStack(spacing: 2) {
+                        Button {
+                            reauthorize()
+                        } label: {
+                            Label(model.isBusy ? "读取中…" : "重新授权", systemImage: model.isBusy ? "hourglass" : "key.fill")
                         }
-                    } label: {
-                        Label(model.isBusy ? "读取中…" : "重新授权", systemImage: model.isBusy ? "hourglass" : "key.fill")
+                        .acceptsFirstMouse()
+                        .help("使用原 Client ID 重新登录 Microsoft，并替换已失效的 Refresh Token")
+                        Menu {
+                            ForEach(MicrosoftSignInBrowser.allCases) { browser in
+                                Button {
+                                    reauthorize(using: browser)
+                                } label: {
+                                    Label(browser.label, systemImage: browser.systemImage)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .frame(minWidth: 14)
+                        }
+                        .acceptsFirstMouse()
+                        .accessibilityLabel("选择授权浏览器")
+                        .help("选择重新授权时使用的浏览器")
                     }
                     .disabled(reauthorizationAccountID == nil || model.isBusy || model.isAccountBatchRunning)
-                    .acceptsFirstMouse()
-                    .help("使用原 Client ID 重新登录 Microsoft，并替换已失效的 Refresh Token")
 
                     Button {
                         model.validateManagedAccounts(ids: model.managedAccountSelection)
@@ -6071,7 +6231,7 @@ struct IMAPCredentialFields: View {
 struct MicrosoftSignInFloatingPanelView: View {
     let prompt: MicrosoftSignInPrompt
     let copyCode: () -> Void
-    let reopenPage: () -> Void
+    let reopenPage: (MicrosoftSignInBrowser) -> Void
     let cancel: () -> Void
 
     var body: some View {
@@ -6098,7 +6258,17 @@ struct MicrosoftSignInFloatingPanelView: View {
             HStack(spacing: 8) {
                 Button("复制验证码", action: copyCode)
                     .acceptsFirstMouse()
-                Button("重新打开网页", action: reopenPage)
+                Menu {
+                    ForEach(MicrosoftSignInBrowser.allCases) { browser in
+                        Button {
+                            reopenPage(browser)
+                        } label: {
+                            Label(browser.label, systemImage: browser.systemImage)
+                        }
+                    }
+                } label: {
+                    Label("重新打开网页", systemImage: "safari")
+                }
                     .acceptsFirstMouse()
                 Spacer(minLength: 0)
                 Button("取消", role: .cancel, action: cancel)
@@ -6138,7 +6308,17 @@ struct MicrosoftSignInProgressView: View {
                 HStack(spacing: 8) {
                     Button("复制验证码") { model.copyMicrosoftSignInCode() }
                         .acceptsFirstMouse()
-                    Button("重新打开网页") { model.reopenMicrosoftSignInPage() }
+                    Menu {
+                        ForEach(MicrosoftSignInBrowser.allCases) { browser in
+                            Button {
+                                model.reopenMicrosoftSignInPage(using: browser)
+                            } label: {
+                                Label(browser.label, systemImage: browser.systemImage)
+                            }
+                        }
+                    } label: {
+                        Label("重新打开网页", systemImage: "safari")
+                    }
                         .acceptsFirstMouse()
                     Spacer(minLength: 0)
                     Button("取消", role: .cancel) { model.cancelMicrosoftSignIn() }
