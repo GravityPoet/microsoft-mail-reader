@@ -6246,7 +6246,7 @@ struct AccountManagerView: View {
                     }
                     .disabled(selectedCount != 1 || model.isAccountBatchRunning)
 
-                    HStack(spacing: 2) {
+                    HStack(spacing: 4) {
                         Button {
                             reauthorize()
                         } label: {
@@ -6263,13 +6263,25 @@ struct AccountManagerView: View {
                                 }
                             }
                         } label: {
-                            Image(systemName: "chevron.down")
-                                .frame(minWidth: 14)
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(width: 28, height: 28)
                         }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
                         .acceptsFirstMouse()
                         .accessibilityLabel("备用授权打开方式")
                         .help("主按钮固定打开 Cloak Picker 账号选择器；这里可改用系统默认浏览器")
+                        .background(
+                            Color(nsColor: .controlBackgroundColor),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 1)
+                        )
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(reauthorizationAccountID == nil || model.isBusy || model.isAccountBatchRunning)
 
                     Button {
