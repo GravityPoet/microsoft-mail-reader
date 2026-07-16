@@ -83,6 +83,36 @@ struct NativeMailReaderLogicTests {
             !AutomaticReadPolicy.shouldFallback(after: .api("network")),
             "网络错误不应回退"
         )
+        try expect(
+            AccountHealthStatus.expired.requiresInteractiveReauthentication,
+            "授权过期账号必须提供交互式重新授权入口"
+        )
+        try expect(
+            AccountHealthStatus.permissionMismatch.requiresInteractiveReauthentication,
+            "权限不匹配账号必须允许通过重新授权补齐权限"
+        )
+        try expect(
+            !AccountHealthStatus.failed.requiresInteractiveReauthentication,
+            "普通请求失败不能被误报为需要重新授权"
+        )
+        try expect(
+            AccountBatchRecoveryPolicy.errorMessage(
+                failureCount: 3,
+                failureStatuses: [.expired, .failed, .permissionMismatch]
+            ) == "3 个账号失败，其中 2 个需要重新授权；请选择一个失败账号并点击“重新授权”。",
+            "批量失败提示必须给出可执行的重新授权路径"
+        )
+        try expect(
+            AccountBatchRecoveryPolicy.errorMessage(
+                failureCount: 1,
+                failureStatuses: [.failed]
+            ) == "部分账号失败；可在账号管理表中查看脱敏错误。",
+            "非授权类失败应保留通用脱敏提示"
+        )
+        try expect(
+            AccountBatchRecoveryPolicy.errorMessage(failureCount: 0, failureStatuses: []) == nil,
+            "批量任务全部成功时不得显示错误"
+        )
         try expect(MailReaderError.config("missing").pausesAutomaticRefresh, "配置错误应暂停自动更新")
         try expect(!MailReaderError.api("temporary").pausesAutomaticRefresh, "临时 API 错误应允许下次重试")
 

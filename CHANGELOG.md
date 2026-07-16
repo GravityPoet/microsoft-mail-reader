@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added one-click Microsoft reauthorization for expired accounts, actionable batch failure summaries, and synchronized account health after single-account reads.
 - Fixed Save and validate so a successful validation immediately loads and displays the mailbox, including after first-time Microsoft web authorization.
 - Added built-in Microsoft device-code OAuth sign-in, conditionally started by Save and validate only when a refresh token is unavailable, with browser launch, copied login code, cancellation, timeout handling, and automatic local refresh-token storage.
 - Blocked Outlook/Microsoft 365 IMAP password authentication before network access and replaced the misleading password form with a compact contextual warning.

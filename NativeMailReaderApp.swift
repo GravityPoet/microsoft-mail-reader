@@ -97,6 +97,10 @@ enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable 
         case .failed: return "失败"
         }
     }
+
+    var requiresInteractiveReauthentication: Bool {
+        self == .expired || self == .permissionMismatch
+    }
 }
 
 struct MailConfig: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -1297,6 +1301,20 @@ enum AccountBatchPurpose: String, Sendable {
         case .validation: return "批量验证"
         case .fetch: return "批量取件"
         }
+    }
+}
+
+struct AccountBatchRecoveryPolicy {
+    static func errorMessage(
+        failureCount: Int,
+        failureStatuses: [AccountHealthStatus]
+    ) -> String? {
+        guard failureCount > 0 else { return nil }
+        let reauthorizationCount = failureStatuses.filter(\.requiresInteractiveReauthentication).count
+        guard reauthorizationCount > 0 else {
+            return "部分账号失败；可在账号管理表中查看脱敏错误。"
+        }
+        return "\(failureCount) 个账号失败，其中 \(reauthorizationCount) 个需要重新授权；请选择一个失败账号并点击“重新授权”。"
     }
 }
 
@@ -3137,6 +3155,10 @@ final class MailViewModel: ObservableObject {
     }
 
     func selectAccount(id: String) {
+        selectAccount(id: id, refreshIfActive: true)
+    }
+
+    private func selectAccount(id: String, refreshIfActive: Bool) {
         guard let account = accounts.first(where: { $0.id == id }) else {
             return
         }
@@ -3150,9 +3172,23 @@ final class MailViewModel: ObservableObject {
         imapAccessTokenCache = nil
         isAutomaticRefreshBlocked = false
         statusText = "已切换账号: \(account.displayName)"
-        if isAutomaticRefreshActive {
+        if refreshIfActive && isAutomaticRefreshActive {
             refreshMessagesIfConfigured()
         }
+    }
+
+    func reauthorizeManagedAccount(id: String) {
+        guard !isBusy, !isAccountBatchRunning else {
+            errorMessage = "请先等待当前操作结束"
+            return
+        }
+        guard let account = accounts.first(where: { $0.id == id }),
+              account.healthStatus.requiresInteractiveReauthentication else {
+            errorMessage = "所选账号当前不需要重新授权"
+            return
+        }
+        selectAccount(id: id, refreshIfActive: false)
+        startMicrosoftSignIn()
     }
 
     func setReadPreference(_ preference: MailReadPreference) {
@@ -3484,7 +3520,10 @@ final class MailViewModel: ObservableObject {
             } else {
                 statusText = "\(purpose.label)完成：成功 \(reduction.successCount)，失败 \(reduction.failureCount)"
             }
-            errorMessage = reduction.failureCount > 0 ? "部分账号失败；可在账号管理表中查看脱敏错误。" : nil
+            errorMessage = AccountBatchRecoveryPolicy.errorMessage(
+                failureCount: reduction.failureCount,
+                failureStatuses: results.compactMap(\.failureStatus)
+            )
         } catch {
             accounts = previousAccounts
             messagesByAccountID = previousMessagesByAccountID
@@ -3532,6 +3571,7 @@ final class MailViewModel: ObservableObject {
                 try await self.loadMessagesForCurrentPreference()
             }
             self.replaceMessages(with: outcome.messages)
+            try self.recordSelectedAccountSuccess(messageCount: outcome.messages.count)
             self.statusText = self.messageLoadStatus(
                 outcome,
                 startedAt: startedAt,
@@ -3655,6 +3695,7 @@ final class MailViewModel: ObservableObject {
                     refreshToken: refreshToken,
                     preference: .graph
                 )
+                try self.recordSelectedAccountSuccess(messageCount: loadedMessages.count)
 
                 let outcome = (messages: loadedMessages, timingDetail: "")
                 self.replaceMessages(with: loadedMessages)
@@ -3754,6 +3795,7 @@ final class MailViewModel: ObservableObject {
         run {
             let outcome = try await self.loadMessagesForCurrentPreference()
             self.replaceMessages(with: outcome.messages)
+            try self.recordSelectedAccountSuccess(messageCount: outcome.messages.count)
             self.statusText = self.messageLoadStatus(outcome, startedAt: startedAt)
         }
     }
@@ -4041,6 +4083,7 @@ final class MailViewModel: ObservableObject {
                 try await operation()
                 self.isAutomaticRefreshBlocked = false
             } catch {
+                self.recordSelectedAccountFailure(error)
                 self.errorMessage = error.localizedDescription
                 if let mailError = error as? MailReaderError,
                    mailError.pausesAutomaticRefresh {
@@ -4050,6 +4093,38 @@ final class MailViewModel: ObservableObject {
             }
             self.isBusy = false
         }
+    }
+
+    private func recordSelectedAccountSuccess(messageCount: Int) throws {
+        guard let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+            return
+        }
+        let previousAccount = accounts[index]
+        let shouldPersist = previousAccount.healthStatus != .healthy
+            || !previousAccount.lastErrorSummary.isEmpty
+            || previousAccount.lastMessageCount != messageCount
+        accounts[index].healthStatus = .healthy
+        accounts[index].lastCheckedAt = Date()
+        accounts[index].lastErrorSummary = ""
+        accounts[index].lastMessageCount = messageCount
+        guard shouldPersist else { return }
+        do {
+            try persistAccountState()
+        } catch {
+            accounts[index] = previousAccount
+            throw error
+        }
+    }
+
+    private func recordSelectedAccountFailure(_ error: Error) {
+        guard let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+            return
+        }
+        let account = accounts[index]
+        accounts[index].healthStatus = AccountHealthClassifier.status(for: error)
+        accounts[index].lastCheckedAt = Date()
+        accounts[index].lastErrorSummary = AccountErrorSanitizer.summary(error: error, account: account)
+        try? persistAccountState()
     }
 
     private func currentGraphConfig() throws -> MailConfig {
@@ -4762,6 +4837,16 @@ struct AccountManagerView: View {
         model.managedAccountSelection.intersection(Set(model.accounts.map(\.id))).count
     }
 
+    private var reauthorizationAccountID: String? {
+        guard selectedCount == 1,
+              let id = model.managedAccountSelection.first,
+              let account = model.accounts.first(where: { $0.id == id }),
+              account.healthStatus.requiresInteractiveReauthentication else {
+            return nil
+        }
+        return id
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
@@ -4899,6 +4984,16 @@ struct AccountManagerView: View {
                         Label("打开所选账号", systemImage: "envelope.open")
                     }
                     .disabled(selectedCount != 1 || model.isAccountBatchRunning)
+
+                    Button {
+                        guard let id = reauthorizationAccountID else { return }
+                        model.reauthorizeManagedAccount(id: id)
+                        dismiss()
+                    } label: {
+                        Label("重新授权", systemImage: "key.fill")
+                    }
+                    .disabled(reauthorizationAccountID == nil || model.isAccountBatchRunning)
+                    .help("使用原 Client ID 重新登录 Microsoft，并替换已失效的 Refresh Token")
 
                     Button {
                         model.validateManagedAccounts(ids: model.managedAccountSelection)
