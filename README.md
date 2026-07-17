@@ -14,7 +14,8 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 - Searchable, filterable, multi-select account manager for batch validation, batch mail reads, local deletion, and credential export.
 - TXT paste/file import with preview for `邮箱----密码----client_id----refresh_token`, including invalid, duplicate, existing, and new-account classification.
 - Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
-- Built-in Microsoft device-code sign-in that is started by **Save and validate** only when a refresh token is missing.
+- Built-in Microsoft device-code sign-in with an explicit authorization status; when a refresh token is missing, the primary action becomes **Authorize Microsoft**.
+- Per-account operation binding and Microsoft `/me` identity verification prevent late requests or misbound tokens from displaying or saving another mailbox under the selected account.
 - Reauthorization can open the Microsoft device-login page in the system default browser or a selected Cloak Picker isolated account.
 - Automatic native read routing: reuse the last successful mode, fall back only for permission mismatches, and keep Graph/IMAP overrides in Advanced Settings.
 - IMAP over SSL/TLS with OAuth2 or password authentication.
@@ -44,7 +45,7 @@ Microsoft Graph setup:
 - The bundled Microsoft Entra / Azure public client id, or another compatible app client id entered in Advanced Settings.
 - The app registration must allow public client flows and delegated Microsoft Graph `Mail.Read` access.
 - For personal Outlook.com accounts, the app registration must support personal Microsoft accounts.
-- The native app uses an entered refresh token directly. If it is left empty, **Save and validate** opens the official Microsoft sign-in page and obtains one automatically.
+- The native app uses an entered refresh token directly. If it is left empty, **Authorize Microsoft** opens the official Microsoft sign-in page and obtains one automatically.
 
 IMAP setup:
 

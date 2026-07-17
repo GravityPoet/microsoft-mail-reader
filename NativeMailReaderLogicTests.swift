@@ -92,8 +92,47 @@ struct NativeMailReaderLogicTests {
             "权限不匹配账号必须允许通过重新授权补齐权限"
         )
         try expect(
+            AccountHealthStatus.authorizationRequired.requiresInteractiveReauthentication,
+            "缺少 Refresh Token 的账号必须显示为需要授权"
+        )
+        try expect(
             !AccountHealthStatus.failed.requiresInteractiveReauthentication,
             "普通请求失败不能被误报为需要重新授权"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.effectiveAuthenticationMode(
+                readPreference: .graph,
+                configuredMode: .password
+            ) == .oauth2,
+            "Graph 账号必须始终明确显示并使用 OAuth2"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                readPreference: .graph,
+                authenticationMode: .password,
+                server: "outlook.office365.com",
+                refreshToken: ""
+            ),
+            "Graph 账号没有 Refresh Token 时必须进入 Microsoft 授权"
+        )
+        try expect(
+            !MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                readPreference: .graph,
+                authenticationMode: .oauth2,
+                server: "outlook.office365.com",
+                refreshToken: String(repeating: "t", count: 40)
+            ),
+            "Graph 账号已有有效 Refresh Token 时不应重复要求授权"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.authorizationStatusLabel(refreshToken: "") == "需要授权",
+            "空 Refresh Token 必须明确显示需要授权"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.authorizationStatusLabel(
+                refreshToken: String(repeating: "t", count: 40)
+            ) == "已保存",
+            "有效 Refresh Token 必须明确显示已保存"
         )
         try expect(
             AccountReauthorizationLaunchPolicy.decision(
@@ -131,9 +170,56 @@ struct NativeMailReaderLogicTests {
             AccountReauthorizationLaunchPolicy.decision(
                 isBusy: false,
                 isAccountBatchRunning: false,
-                status: .healthy
+                status: .healthy,
+                requiresInteractiveSignIn: true
+            ) == .start,
+            "状态尚未更新但 Token 缺失时也必须允许授权"
+        )
+        try expect(
+            AccountReauthorizationLaunchPolicy.decision(
+                isBusy: false,
+                isAccountBatchRunning: false,
+                status: .healthy,
+                requiresInteractiveSignIn: false
             ) == .notRequired,
             "正常账号不能被误导进入重新授权"
+        )
+        let accountOperationBinding = AccountOperationBinding(accountID: "account-a")
+        try expect(
+            accountOperationBinding.isStillSelected(accountID: "account-a"),
+            "账号任务必须允许写回启动它的账号"
+        )
+        try expect(
+            !accountOperationBinding.isStillSelected(accountID: "account-b"),
+            "账号切换后旧任务必须拒绝写入新账号"
+        )
+        let activeOperationID = UUID()
+        try expect(
+            AccountOperationMutationPolicy.canApply(
+                binding: accountOperationBinding,
+                selectedAccountID: "account-a",
+                operationID: activeOperationID,
+                currentOperationID: activeOperationID
+            ),
+            "当前账号的最新任务必须允许提交结果"
+        )
+        try expect(
+            !AccountOperationMutationPolicy.canApply(
+                binding: accountOperationBinding,
+                selectedAccountID: "account-b",
+                operationID: activeOperationID,
+                currentOperationID: activeOperationID
+            ),
+            "切换账号后旧任务结果必须被丢弃"
+        )
+        try expect(
+            !AccountOperationMutationPolicy.canApply(
+                binding: accountOperationBinding,
+                selectedAccountID: "account-a",
+                operationID: activeOperationID,
+                currentOperationID: UUID()
+            ),
+            "被后续任务取代的旧结果必须被丢弃"
         )
         try expect(
             AccountBatchRecoveryPolicy.errorMessage(
@@ -217,6 +303,29 @@ struct NativeMailReaderLogicTests {
             signInBinding.identityDecision(authenticatedEmails: [])
                 == .missingAuthenticatedEmail(expected: "target-account@example.com"),
             "Microsoft 未返回可核对邮箱时必须熔断授权保存"
+        )
+        let verifiedStoredTokenEmail = try MicrosoftAccountIdentityPolicy.verifiedEmail(
+            accountName: "target-account@example.com",
+            emailAddress: "wrong-account@example.com",
+            authenticatedEmails: ["target-account@example.com"]
+        )
+        try expect(
+            verifiedStoredTokenEmail == "target-account@example.com",
+            "Graph 读信前必须确认 Token 对应目标账号"
+        )
+        var mismatchedStoredTokenWasRejected = false
+        do {
+            _ = try MicrosoftAccountIdentityPolicy.verifiedEmail(
+                accountName: "target-account@example.com",
+                emailAddress: "wrong-account@example.com",
+                authenticatedEmails: ["wrong-account@example.com"]
+            )
+        } catch {
+            mismatchedStoredTokenWasRejected = AccountHealthClassifier.status(for: error) == .expired
+        }
+        try expect(
+            mismatchedStoredTokenWasRejected,
+            "已保存但属于其他邮箱的 Token 必须在读取邮件前被拒绝"
         )
         try expect(
             MicrosoftAuthenticationPolicy.trustedVerificationURL("https://microsoft.com/devicelogin") != nil,

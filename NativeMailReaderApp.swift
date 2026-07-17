@@ -118,6 +118,7 @@ enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable 
     case unknown
     case checking
     case healthy
+    case authorizationRequired
     case expired
     case permissionMismatch
     case invalid
@@ -130,6 +131,7 @@ enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable 
         case .unknown: return "未检查"
         case .checking: return "检查中"
         case .healthy: return "正常"
+        case .authorizationRequired: return "需要授权"
         case .expired: return "授权过期"
         case .permissionMismatch: return "权限不匹配"
         case .invalid: return "配置无效"
@@ -138,7 +140,7 @@ enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 
     var requiresInteractiveReauthentication: Bool {
-        self == .expired || self == .permissionMismatch
+        self == .authorizationRequired || self == .expired || self == .permissionMismatch
     }
 }
 
@@ -597,11 +599,13 @@ enum MailReaderError: LocalizedError {
     case config(String)
     case api(String)
     case authentication(String)
+    case authorizationRequired(String)
     case modeUnavailable(String)
 
     var errorDescription: String? {
         switch self {
-        case .config(let message), .api(let message), .authentication(let message), .modeUnavailable(let message):
+        case .config(let message), .api(let message), .authentication(let message),
+             .authorizationRequired(let message), .modeUnavailable(let message):
             return message
         }
     }
@@ -615,7 +619,7 @@ enum MailReaderError: LocalizedError {
 
     var pausesAutomaticRefresh: Bool {
         switch self {
-        case .config, .authentication, .modeUnavailable:
+        case .config, .authentication, .authorizationRequired, .modeUnavailable:
             return true
         case .api:
             return false
@@ -732,6 +736,30 @@ struct MicrosoftAccountIdentityPolicy {
         }
         return .matched(email: expected)
     }
+
+    static func verifiedEmail(
+        accountName: String,
+        emailAddress: String,
+        authenticatedEmails: [String]
+    ) throws -> String {
+        switch decision(
+            accountName: accountName,
+            emailAddress: emailAddress,
+            authenticatedEmails: authenticatedEmails
+        ) {
+        case .matched(let email):
+            return email
+        case .mismatch(let expected, let authenticated):
+            throw MailReaderError.authentication(
+                "Microsoft 账号不匹配：本机记录是 \(expected)，当前 Token 属于 \(authenticated ?? "无法识别")。请重新授权正确账号。"
+            )
+        case .missingAuthenticatedEmail(let expected):
+            let target = expected.map { "（本机记录：\($0)）" } ?? ""
+            throw MailReaderError.authentication(
+                "Microsoft 当前用户资料没有可核对的邮箱地址\(target)，已停止读取。"
+            )
+        }
+    }
 }
 
 struct MicrosoftSignInBinding: Equatable, Sendable {
@@ -749,6 +777,26 @@ struct MicrosoftSignInBinding: Equatable, Sendable {
             emailAddress: emailAddress,
             authenticatedEmails: authenticatedEmails
         )
+    }
+}
+
+struct AccountOperationBinding: Equatable, Sendable {
+    let accountID: String
+
+    func isStillSelected(accountID currentAccountID: String) -> Bool {
+        accountID == currentAccountID
+    }
+}
+
+struct AccountOperationMutationPolicy {
+    static func canApply(
+        binding: AccountOperationBinding,
+        selectedAccountID: String,
+        operationID: UUID,
+        currentOperationID: UUID?
+    ) -> Bool {
+        binding.isStillSelected(accountID: selectedAccountID)
+            && operationID == currentOperationID
     }
 }
 
@@ -811,13 +859,56 @@ struct MicrosoftAuthenticationPolicy {
         server: String,
         refreshToken: String
     ) -> Bool {
-        let hasRefreshToken = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).count >= 40
+        let hasRefreshToken = hasUsableRefreshToken(refreshToken)
         switch authenticationMode {
         case .oauth2:
             return !hasRefreshToken
         case .password:
             return !passwordAuthenticationIsSupported(server: server) && !hasRefreshToken
         }
+    }
+
+    static func hasUsableRefreshToken(_ refreshToken: String) -> Bool {
+        refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).count >= 40
+    }
+
+    static func effectiveAuthenticationMode(
+        readPreference: MailReadPreference,
+        configuredMode: IMAPAuthenticationMode
+    ) -> IMAPAuthenticationMode {
+        readPreference == .graph ? .oauth2 : configuredMode
+    }
+
+    static func requiresInteractiveSignIn(
+        readPreference: MailReadPreference,
+        authenticationMode: IMAPAuthenticationMode,
+        server: String,
+        refreshToken: String
+    ) -> Bool {
+        if readPreference == .graph {
+            return !hasUsableRefreshToken(refreshToken)
+        }
+        return shouldStartWebSignIn(
+            authenticationMode: authenticationMode,
+            server: server,
+            refreshToken: refreshToken
+        )
+    }
+
+    static func authorizationStatusLabel(refreshToken: String) -> String {
+        hasUsableRefreshToken(refreshToken) ? "已保存" : "需要授权"
+    }
+}
+
+extension MailAccountProfile {
+    var requiresMicrosoftInteractiveSignIn: Bool {
+        healthStatus.requiresInteractiveReauthentication
+            || MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                readPreference: readPreference,
+                authenticationMode: imapAuthenticationMode,
+                server: imapServer,
+                refreshToken: refreshToken
+            )
     }
 }
 
@@ -1919,6 +2010,8 @@ struct AccountHealthClassifier {
             return .invalid
         case .authentication:
             return .expired
+        case .authorizationRequired:
+            return .authorizationRequired
         case .modeUnavailable:
             return .permissionMismatch
         case .api:
@@ -2017,9 +2110,10 @@ struct AccountReauthorizationLaunchPolicy {
     static func decision(
         isBusy: Bool,
         isAccountBatchRunning: Bool,
-        status: AccountHealthStatus
+        status: AccountHealthStatus,
+        requiresInteractiveSignIn: Bool = false
     ) -> AccountReauthorizationLaunchDecision {
-        guard status.requiresInteractiveReauthentication else {
+        guard status.requiresInteractiveReauthentication || requiresInteractiveSignIn else {
             return .notRequired
         }
         guard !isBusy, !isAccountBatchRunning else {
@@ -2142,6 +2236,12 @@ struct AccountMailService {
         let config = try graphConfig(account: account, cacheFile: cacheFile, scope: normalizedGraphScope(account.scope))
         let token = try await GraphClient.exchangeRefreshToken(config)
         let rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? config.refreshToken
+        let profile = try await GraphClient.signedInUserProfile(accessToken: token.accessToken)
+        _ = try MicrosoftAccountIdentityPolicy.verifiedEmail(
+            accountName: account.name,
+            emailAddress: account.emailAddress,
+            authenticatedEmails: profile.authenticatedEmails
+        )
         let messages = try await GraphClient.listMessages(
             accessToken: token.accessToken,
             folder: try normalizedGraphFolder(options.folder),
@@ -2227,7 +2327,7 @@ struct AccountMailService {
         }
         let refreshToken = account.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard refreshToken.count >= 40 else {
-            throw MailReaderError.config("缺少有效 Refresh Token")
+            throw MailReaderError.authorizationRequired("缺少有效 Refresh Token，请授权 Microsoft 账号")
         }
         let tenant = account.tenant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "common"
@@ -3966,12 +4066,16 @@ final class MailViewModel: ObservableObject {
 
     let store: ConfigStore
     private var graphAccessTokenCache: (key: String, token: String, expiresAt: Date)?
+    private var graphIdentityVerificationCacheKey: String?
     private var imapAccessTokenCache: (key: String, token: String, expiresAt: Date)?
     private let microsoftSignInPanelController = MicrosoftSignInFloatingPanelController()
     private var microsoftSignInTask: Task<Void, Never>?
+    private var accountOperationTask: Task<Void, Never>?
     private var cloakLaunchProcess: Process?
     private var accountBatchTask: Task<Void, Never>?
     private var microsoftSignInID: UUID?
+    private var accountOperationID: UUID?
+    private var accountOperationBinding: AccountOperationBinding?
     private var isAutomaticRefreshActive = false
     private var isAutomaticRefreshBlocked = false
 
@@ -4036,13 +4140,51 @@ final class MailViewModel: ObservableObject {
         !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: imapServer)
     }
 
-    var shouldChooseCloakAccountBeforeSaving: Bool {
-        microsoftSignInBrowser == .cloakPicker
-            && MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
-                authenticationMode: imapAuthenticationMode,
+    var effectiveAuthenticationMode: IMAPAuthenticationMode {
+        MicrosoftAuthenticationPolicy.effectiveAuthenticationMode(
+            readPreference: readPreference,
+            configuredMode: imapAuthenticationMode
+        )
+    }
+
+    var requiresMicrosoftSignInBeforeSaving: Bool {
+        selectedAccount?.healthStatus.requiresInteractiveReauthentication == true
+            || MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                readPreference: readPreference,
+                authenticationMode: effectiveAuthenticationMode,
                 server: imapServer,
                 refreshToken: refreshTokenInput
             )
+    }
+
+    var microsoftAuthorizationStatusLabel: String {
+        if !MicrosoftAuthenticationPolicy.hasUsableRefreshToken(refreshTokenInput) {
+            return "需要授权"
+        }
+        switch selectedAccount?.healthStatus {
+        case .expired:
+            return "需要重新授权"
+        case .permissionMismatch:
+            return "需要补充授权"
+        case .authorizationRequired:
+            return "需要授权"
+        default:
+            return MicrosoftAuthenticationPolicy.authorizationStatusLabel(
+                refreshToken: refreshTokenInput
+            )
+        }
+    }
+
+    var configurationActionLabel: String {
+        if isBusy {
+            return requiresMicrosoftSignInBeforeSaving ? "正在授权..." : "正在验证..."
+        }
+        return requiresMicrosoftSignInBeforeSaving ? "授权 Microsoft" : "保存并验证"
+    }
+
+    var shouldChooseCloakAccountBeforeSaving: Bool {
+        microsoftSignInBrowser == .cloakPicker
+            && requiresMicrosoftSignInBeforeSaving
     }
 
     var currentCloakAccountSuggestion: String? {
@@ -4128,6 +4270,7 @@ final class MailViewModel: ObservableObject {
         guard let account = accounts.first(where: { $0.id == id }) else {
             return
         }
+        cancelAccountOperation(ifSwitchingTo: id)
         cancelMicrosoftSignIn()
         selectedAccountID = id
         applyAccount(account)
@@ -4161,7 +4304,8 @@ final class MailViewModel: ObservableObject {
         switch AccountReauthorizationLaunchPolicy.decision(
             isBusy: isBusy,
             isAccountBatchRunning: isAccountBatchRunning,
-            status: account.healthStatus
+            status: account.healthStatus,
+            requiresInteractiveSignIn: account.requiresMicrosoftInteractiveSignIn
         ) {
         case .busy:
             errorMessage = "当前读取或批量任务尚未结束；完成后即可重新授权"
@@ -4182,6 +4326,10 @@ final class MailViewModel: ObservableObject {
             return
         }
         readPreference = preference
+        imapAuthenticationMode = MicrosoftAuthenticationPolicy.effectiveAuthenticationMode(
+            readPreference: preference,
+            configuredMode: imapAuthenticationMode
+        )
         graphAccessTokenCache = nil
         imapAccessTokenCache = nil
         isAutomaticRefreshBlocked = false
@@ -4196,6 +4344,7 @@ final class MailViewModel: ObservableObject {
             errorMessage = "批量任务运行时不能新增账号"
             return
         }
+        cancelActiveAccountOperation()
         cancelMicrosoftSignIn()
         let selectedTemplate = selectedAccount.flatMap { UUID(uuidString: $0.clientID) == nil ? nil : $0 }
         let account = blankAccount(
@@ -4330,6 +4479,7 @@ final class MailViewModel: ObservableObject {
         let previousSelectedAccountID = selectedAccountID
         let previousSelection = managedAccountSelection
         let previousMessagesByAccountID = messagesByAccountID
+        cancelActiveAccountOperation()
         cancelMicrosoftSignIn()
 
         accounts.removeAll { ids.contains($0.id) }
@@ -4494,7 +4644,7 @@ final class MailViewModel: ObservableObject {
         if let selected = accounts.first(where: { $0.id == selectedAccountID }) {
             applyAccount(selected)
             if purpose == .fetch, let cachedMessages = messagesByAccountID[selected.id] {
-                replaceMessages(with: cachedMessages)
+                replaceMessages(with: cachedMessages, for: selected.id)
             }
         }
 
@@ -4533,31 +4683,32 @@ final class MailViewModel: ObservableObject {
         if imapAuthenticationMode == .password && passwordAuthenticationBlocked {
             useOAuth2Authentication()
         }
-        if MicrosoftAuthenticationPolicy.shouldStartWebSignIn(
-            authenticationMode: imapAuthenticationMode,
-            server: imapServer,
-            refreshToken: refreshTokenInput
-        ) {
+        if requiresMicrosoftSignInBeforeSaving {
+            imapAuthenticationMode = .oauth2
             startMicrosoftSignIn(cloakAccountName: cloakAccountName)
             return
         }
 
         let startedAt = Date()
-        run {
+        run { binding in
             let outcome = try await SaveAndLoadWorkflow.run {
                 switch self.readPreference {
                 case .automatic:
-                    try await self.validateAutomaticConfiguration()
+                    try await self.validateAutomaticConfiguration(binding: binding)
                 case .graph:
-                    try await self.validateGraphConfiguration(preference: .graph)
+                    try await self.validateGraphConfiguration(preference: .graph, binding: binding)
                 case .imap:
-                    try await self.validateIMAPConfiguration(preference: .imap)
+                    try await self.validateIMAPConfiguration(preference: .imap, binding: binding)
                 }
             } load: {
-                try await self.loadMessagesForCurrentPreference()
+                try await self.loadMessagesForCurrentPreference(binding: binding)
             }
-            self.replaceMessages(with: outcome.messages)
-            try self.recordSelectedAccountSuccess(messageCount: outcome.messages.count)
+            try self.ensureAccountOperationIsCurrent(binding)
+            self.replaceMessages(with: outcome.messages, for: binding.accountID)
+            try self.recordAccountSuccess(
+                messageCount: outcome.messages.count,
+                accountID: binding.accountID
+            )
             self.statusText = self.messageLoadStatus(
                 outcome,
                 startedAt: startedAt,
@@ -4699,20 +4850,11 @@ final class MailViewModel: ObservableObject {
                       signInBinding.isStillSelected(accountID: self.selectedAccountID) else {
                     throw CancellationError()
                 }
-                let verifiedEmail: String
-                switch signInBinding.identityDecision(authenticatedEmails: profile.authenticatedEmails) {
-                case .matched(let email):
-                    verifiedEmail = email
-                case .mismatch(let expected, let authenticated):
-                    let actual = authenticated ?? "无法识别"
-                    throw MailReaderError.authentication(
-                        "Microsoft 账号不匹配：当前记录是 \(expected)，网页登录的是 \(actual)。本次授权未保存，请切换到正确账号后重试。"
-                    )
-                case .missingAuthenticatedEmail:
-                    throw MailReaderError.authentication(
-                        "Microsoft 当前用户资料没有可核对的邮箱地址，本次授权未保存。"
-                    )
-                }
+                let verifiedEmail = try MicrosoftAccountIdentityPolicy.verifiedEmail(
+                    accountName: signInBinding.accountName,
+                    emailAddress: signInBinding.emailAddress,
+                    authenticatedEmails: profile.authenticatedEmails
+                )
 
                 let loadStartedAt = Date()
                 self.statusText = "账号身份核对成功，正在读取邮件..."
@@ -4749,20 +4891,33 @@ final class MailViewModel: ObservableObject {
                 self.refreshTokenInput = refreshToken
                 self.hasRefreshToken = true
                 self.graphAccessTokenCache = (
-                    key: self.graphTokenCacheKey(config: graphConfig),
+                    key: self.graphTokenCacheKey(
+                        config: graphConfig,
+                        accountID: signInBinding.accountID
+                    ),
                     token: token.accessToken,
                     expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
+                )
+                self.graphIdentityVerificationCacheKey = self.graphIdentityCacheKey(
+                    accountID: signInBinding.accountID,
+                    accountName: signInBinding.accountName,
+                    emailAddress: signInBinding.emailAddress,
+                    accessToken: token.accessToken
                 )
                 try self.persistCurrentAccount(
                     graphConfig: graphConfig,
                     refreshToken: refreshToken,
                     preference: .graph,
+                    accountID: signInBinding.accountID,
                     verifiedEmailAddress: verifiedEmail
                 )
-                try self.recordSelectedAccountSuccess(messageCount: loadedMessages.count)
+                try self.recordAccountSuccess(
+                    messageCount: loadedMessages.count,
+                    accountID: signInBinding.accountID
+                )
 
                 let outcome = (messages: loadedMessages, timingDetail: "")
-                self.replaceMessages(with: loadedMessages)
+                self.replaceMessages(with: loadedMessages, for: signInBinding.accountID)
                 self.dismissMicrosoftSignInPrompt()
                 self.isAutomaticRefreshBlocked = false
                 self.errorMessage = nil
@@ -4931,22 +5086,28 @@ final class MailViewModel: ObservableObject {
 
     func loadMessages() {
         let startedAt = Date()
-        run {
-            let outcome = try await self.loadMessagesForCurrentPreference()
-            self.replaceMessages(with: outcome.messages)
-            try self.recordSelectedAccountSuccess(messageCount: outcome.messages.count)
+        run { binding in
+            let outcome = try await self.loadMessagesForCurrentPreference(binding: binding)
+            try self.ensureAccountOperationIsCurrent(binding)
+            self.replaceMessages(with: outcome.messages, for: binding.accountID)
+            try self.recordAccountSuccess(
+                messageCount: outcome.messages.count,
+                accountID: binding.accountID
+            )
             self.statusText = self.messageLoadStatus(outcome, startedAt: startedAt)
         }
     }
 
-    private func loadMessagesForCurrentPreference() async throws -> (messages: [MailMessage], timingDetail: String) {
+    private func loadMessagesForCurrentPreference(
+        binding: AccountOperationBinding
+    ) async throws -> (messages: [MailMessage], timingDetail: String) {
         switch readPreference {
         case .automatic:
-            return try await loadMessagesAutomatically()
+            return try await loadMessagesAutomatically(binding: binding)
         case .graph:
-            return try await loadGraphMessages(preference: .graph)
+            return try await loadGraphMessages(preference: .graph, binding: binding)
         case .imap:
-            return try await loadIMAPMessages(preference: .imap)
+            return try await loadIMAPMessages(preference: .imap, binding: binding)
         }
     }
 
@@ -4965,17 +5126,17 @@ final class MailViewModel: ObservableObject {
         return "\(prefix)；\(result)"
     }
 
-    private func validateAutomaticConfiguration() async throws {
+    private func validateAutomaticConfiguration(binding: AccountOperationBinding) async throws {
         graphAccessTokenCache = nil
         imapAccessTokenCache = nil
 
         if imapAuthenticationMode == .password {
-            try await validateIMAPConfiguration(preference: .automatic)
+            try await validateIMAPConfiguration(preference: .automatic, binding: binding)
             return
         }
 
         do {
-            try await validateGraphConfiguration(preference: .automatic)
+            try await validateGraphConfiguration(preference: .automatic, binding: binding)
         } catch {
             guard shouldTryAnotherMode(after: error) else {
                 throw error
@@ -4983,7 +5144,7 @@ final class MailViewModel: ObservableObject {
             try requireEmailForAutomaticIMAPFallback()
             statusText = "Graph 权限不可用，正在验证 IMAP..."
             do {
-                try await validateIMAPConfiguration(preference: .automatic)
+                try await validateIMAPConfiguration(preference: .automatic, binding: binding)
             } catch let imapError {
                 if shouldTryAnotherMode(after: imapError) {
                     throw automaticModesUnavailableError()
@@ -4993,10 +5154,13 @@ final class MailViewModel: ObservableObject {
         }
     }
 
-    private func validateGraphConfiguration(preference: MailReadPreference) async throws {
+    private func validateGraphConfiguration(
+        preference: MailReadPreference,
+        binding: AccountOperationBinding
+    ) async throws {
         graphAccessTokenCache = nil
         statusText = "正在验证 Graph 权限..."
-        let prepared = try await prepareGraphAccess()
+        let prepared = try await prepareGraphAccess(binding: binding)
         _ = try await GraphClient.listMessages(
             accessToken: prepared.accessToken,
             folder: normalizedGraphFolder(),
@@ -5006,29 +5170,38 @@ final class MailViewModel: ObservableObject {
             unreadOnly: false,
             allowRemoteImages: false
         )
+        try ensureAccountOperationIsCurrent(binding)
         try persistCurrentAccount(
             graphConfig: prepared.config,
             refreshToken: prepared.config.refreshToken,
-            preference: preference
+            preference: preference,
+            accountID: binding.accountID
         )
         hasRefreshToken = true
     }
 
-    private func validateIMAPConfiguration(preference: MailReadPreference) async throws {
+    private func validateIMAPConfiguration(
+        preference: MailReadPreference,
+        binding: AccountOperationBinding
+    ) async throws {
         imapAccessTokenCache = nil
         statusText = "正在验证 IMAP 登录..."
-        let prepared = try await prepareIMAPConfig()
+        let prepared = try await prepareIMAPConfig(binding: binding)
         try await IMAPClient.validateLogin(prepared.config)
+        try ensureAccountOperationIsCurrent(binding)
         try persistCurrentAccount(
             imapConfig: prepared.config,
             refreshToken: prepared.refreshToken,
-            preference: preference
+            preference: preference,
+            accountID: binding.accountID
         )
     }
 
-    private func loadMessagesAutomatically() async throws -> (messages: [MailMessage], timingDetail: String) {
+    private func loadMessagesAutomatically(
+        binding: AccountOperationBinding
+    ) async throws -> (messages: [MailMessage], timingDetail: String) {
         if imapAuthenticationMode == .password {
-            return try await loadIMAPMessages(preference: .automatic)
+            return try await loadIMAPMessages(preference: .automatic, binding: binding)
         }
 
         let initialMode = AutomaticReadPolicy.initialMode(
@@ -5038,14 +5211,14 @@ final class MailViewModel: ObservableObject {
         )
         if initialMode == .imap {
             do {
-                return try await loadIMAPMessages(preference: .automatic)
+                return try await loadIMAPMessages(preference: .automatic, binding: binding)
             } catch {
                 guard shouldTryAnotherMode(after: error) else {
                     throw error
                 }
                 statusText = "IMAP 权限不可用，正在尝试 Graph..."
                 do {
-                    return try await loadGraphMessages(preference: .automatic)
+                    return try await loadGraphMessages(preference: .automatic, binding: binding)
                 } catch let graphError {
                     if shouldTryAnotherMode(after: graphError) {
                         throw automaticModesUnavailableError()
@@ -5056,7 +5229,7 @@ final class MailViewModel: ObservableObject {
         }
 
         do {
-            return try await loadGraphMessages(preference: .automatic)
+            return try await loadGraphMessages(preference: .automatic, binding: binding)
         } catch {
             guard shouldTryAnotherMode(after: error) else {
                 throw error
@@ -5064,7 +5237,7 @@ final class MailViewModel: ObservableObject {
             try requireEmailForAutomaticIMAPFallback()
             statusText = "Graph 权限不可用，正在尝试 IMAP..."
             do {
-                return try await loadIMAPMessages(preference: .automatic)
+                return try await loadIMAPMessages(preference: .automatic, binding: binding)
             } catch let imapError {
                 if shouldTryAnotherMode(after: imapError) {
                     throw automaticModesUnavailableError()
@@ -5074,9 +5247,12 @@ final class MailViewModel: ObservableObject {
         }
     }
 
-    private func loadGraphMessages(preference: MailReadPreference) async throws -> (messages: [MailMessage], timingDetail: String) {
+    private func loadGraphMessages(
+        preference: MailReadPreference,
+        binding: AccountOperationBinding
+    ) async throws -> (messages: [MailMessage], timingDetail: String) {
         statusText = "正在更新 Microsoft 登录凭据..."
-        let prepared = try await prepareGraphAccess()
+        let prepared = try await prepareGraphAccess(binding: binding)
         statusText = "正在读取 Graph 邮件..."
         let loaded = try await GraphClient.listMessages(
             accessToken: prepared.accessToken,
@@ -5087,33 +5263,42 @@ final class MailViewModel: ObservableObject {
             unreadOnly: unreadOnly,
             allowRemoteImages: allowRemoteImages
         )
+        try ensureAccountOperationIsCurrent(binding)
+        let boundAccount = accounts.first(where: { $0.id == binding.accountID })
         let shouldPersist = prepared.config.refreshToken != refreshTokenInput
-            || selectedAccount?.readMode != .graph
-            || selectedAccount?.readPreference != preference
+            || boundAccount?.readMode != .graph
+            || boundAccount?.readPreference != preference
         if shouldPersist {
             try persistCurrentAccount(
                 graphConfig: prepared.config,
                 refreshToken: prepared.config.refreshToken,
-                preference: preference
+                preference: preference,
+                accountID: binding.accountID
             )
         }
         hasRefreshToken = true
         return (loaded, "")
     }
 
-    private func loadIMAPMessages(preference: MailReadPreference) async throws -> (messages: [MailMessage], timingDetail: String) {
+    private func loadIMAPMessages(
+        preference: MailReadPreference,
+        binding: AccountOperationBinding
+    ) async throws -> (messages: [MailMessage], timingDetail: String) {
         statusText = "正在连接 IMAP 服务器..."
-        let prepared = try await prepareIMAPConfig()
+        let prepared = try await prepareIMAPConfig(binding: binding)
         statusText = includeBody ? "正在批量读取邮件和正文..." : "正在批量读取邮件列表..."
         let result = try await IMAPClient.listMessages(config: prepared.config, top: top, pages: pages)
+        try ensureAccountOperationIsCurrent(binding)
+        let boundAccount = accounts.first(where: { $0.id == binding.accountID })
         let shouldPersist = (imapAuthenticationMode == .oauth2 && prepared.refreshToken != refreshTokenInput)
-            || selectedAccount?.readMode != .imap
-            || selectedAccount?.readPreference != preference
+            || boundAccount?.readMode != .imap
+            || boundAccount?.readPreference != preference
         if shouldPersist {
             try persistCurrentAccount(
                 imapConfig: prepared.config,
                 refreshToken: prepared.refreshToken,
-                preference: preference
+                preference: preference,
+                accountID: binding.accountID
             )
         }
         return (result.messages, result.reusedSession ? "，已复用登录" : "，首次连接")
@@ -5163,12 +5348,12 @@ final class MailViewModel: ObservableObject {
         loadMessages()
     }
 
-    private func replaceMessages(with loaded: [MailMessage]) {
+    private func replaceMessages(with loaded: [MailMessage], for accountID: String) {
+        guard !accountID.isEmpty else { return }
+        messagesByAccountID[accountID] = loaded
+        guard selectedAccountID == accountID else { return }
         let previousSelection = selectedMessageID
         messages = loaded
-        if !selectedAccountID.isEmpty {
-            messagesByAccountID[selectedAccountID] = loaded
-        }
 
         let loadedIDs = Set(loaded.map(\.id))
         locallyViewedMessageIDs.formIntersection(loadedIDs)
@@ -5211,18 +5396,52 @@ final class MailViewModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([store.envFile])
     }
 
-    private func run(_ operation: @escaping () async throws -> Void) {
+    private func run(
+        _ operation: @escaping (AccountOperationBinding) async throws -> Void
+    ) {
         guard !isBusy, !isAccountBatchRunning else {
             return
         }
+        let binding = AccountOperationBinding(accountID: selectedAccountID)
+        let operationID = UUID()
+        accountOperationBinding = binding
+        accountOperationID = operationID
         isBusy = true
         errorMessage = nil
-        Task {
+        accountOperationTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.accountOperationID == operationID {
+                    self.accountOperationTask = nil
+                    self.accountOperationBinding = nil
+                    self.accountOperationID = nil
+                    self.isBusy = false
+                }
+            }
             do {
-                try await operation()
+                try await operation(binding)
+                try self.ensureAccountOperationIsCurrent(binding)
+                guard AccountOperationMutationPolicy.canApply(
+                    binding: binding,
+                    selectedAccountID: self.selectedAccountID,
+                    operationID: operationID,
+                    currentOperationID: self.accountOperationID
+                ) else {
+                    throw CancellationError()
+                }
                 self.isAutomaticRefreshBlocked = false
+            } catch is CancellationError {
+                return
             } catch {
-                self.recordSelectedAccountFailure(error)
+                guard AccountOperationMutationPolicy.canApply(
+                    binding: binding,
+                    selectedAccountID: self.selectedAccountID,
+                    operationID: operationID,
+                    currentOperationID: self.accountOperationID
+                ) else {
+                    return
+                }
+                self.recordAccountFailure(error, accountID: binding.accountID)
                 self.errorMessage = error.localizedDescription
                 if let mailError = error as? MailReaderError,
                    mailError.pausesAutomaticRefresh {
@@ -5230,12 +5449,35 @@ final class MailViewModel: ObservableObject {
                     self.statusText = "自动更新已暂停：请检查账号配置或登录授权"
                 }
             }
-            self.isBusy = false
         }
     }
 
-    private func recordSelectedAccountSuccess(messageCount: Int) throws {
-        guard let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+    private func ensureAccountOperationIsCurrent(_ binding: AccountOperationBinding) throws {
+        try Task.checkCancellation()
+        guard binding.isStillSelected(accountID: selectedAccountID) else {
+            throw CancellationError()
+        }
+    }
+
+    private func cancelAccountOperation(ifSwitchingTo accountID: String) {
+        guard let binding = accountOperationBinding,
+              !binding.isStillSelected(accountID: accountID) else {
+            return
+        }
+        cancelActiveAccountOperation()
+    }
+
+    private func cancelActiveAccountOperation() {
+        guard accountOperationTask != nil else { return }
+        accountOperationTask?.cancel()
+        accountOperationTask = nil
+        accountOperationBinding = nil
+        accountOperationID = nil
+        isBusy = false
+    }
+
+    private func recordAccountSuccess(messageCount: Int, accountID: String) throws {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else {
             return
         }
         let previousAccount = accounts[index]
@@ -5255,8 +5497,8 @@ final class MailViewModel: ObservableObject {
         }
     }
 
-    private func recordSelectedAccountFailure(_ error: Error) {
-        guard let index = accounts.firstIndex(where: { $0.id == selectedAccountID }) else {
+    private func recordAccountFailure(_ error: Error, accountID: String) {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else {
             return
         }
         let account = accounts[index]
@@ -5280,7 +5522,9 @@ final class MailViewModel: ObservableObject {
             throw MailReaderError.config("Scope 必须以 https://graph.microsoft.com/ 开头")
         }
         if refreshToken.count < 40 {
-            throw MailReaderError.config("缺少 Refresh Token，或格式不正确（长度应至少为 40 字符）")
+            throw MailReaderError.authorizationRequired(
+                "缺少 Refresh Token，或格式不正确；请授权 Microsoft 账号"
+            )
         }
 
         return MailConfig(
@@ -5293,16 +5537,21 @@ final class MailViewModel: ObservableObject {
         )
     }
 
-    private func prepareGraphAccess() async throws -> (config: MailConfig, accessToken: String) {
+    private func prepareGraphAccess(
+        binding: AccountOperationBinding
+    ) async throws -> (config: MailConfig, accessToken: String) {
+        try ensureAccountOperationIsCurrent(binding)
         let config = try currentGraphConfig()
-        let cacheKey = graphTokenCacheKey(config: config)
+        let cacheKey = graphTokenCacheKey(config: config, accountID: binding.accountID)
         if let cached = graphAccessTokenCache,
            cached.key == cacheKey,
            cached.expiresAt > Date() {
+            try await verifyGraphIdentity(accessToken: cached.token, binding: binding)
             return (config, cached.token)
         }
 
         let token = try await GraphClient.exchangeRefreshToken(config)
+        try ensureAccountOperationIsCurrent(binding)
         let effectiveRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? config.refreshToken
         let effectiveConfig = MailConfig(
             clientID: config.clientID,
@@ -5313,17 +5562,58 @@ final class MailViewModel: ObservableObject {
             cacheFile: config.cacheFile
         )
         let lifetime = max(300, min(token.expiresIn ?? 3_600, 3_600))
+        try await verifyGraphIdentity(accessToken: token.accessToken, binding: binding)
         graphAccessTokenCache = (
-            key: graphTokenCacheKey(config: effectiveConfig),
+            key: graphTokenCacheKey(config: effectiveConfig, accountID: binding.accountID),
             token: token.accessToken,
             expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
         )
         return (effectiveConfig, token.accessToken)
     }
 
-    private func graphTokenCacheKey(config: MailConfig) -> String {
+    private func verifyGraphIdentity(
+        accessToken: String,
+        binding: AccountOperationBinding
+    ) async throws {
+        try ensureAccountOperationIsCurrent(binding)
+        guard let account = accounts.first(where: { $0.id == binding.accountID }) else {
+            throw CancellationError()
+        }
+        let cacheKey = graphIdentityCacheKey(
+            accountID: binding.accountID,
+            accountName: account.name,
+            emailAddress: account.emailAddress,
+            accessToken: accessToken
+        )
+        if graphIdentityVerificationCacheKey == cacheKey {
+            return
+        }
+        let profile = try await GraphClient.signedInUserProfile(accessToken: accessToken)
+        try ensureAccountOperationIsCurrent(binding)
+        _ = try MicrosoftAccountIdentityPolicy.verifiedEmail(
+            accountName: account.name,
+            emailAddress: account.emailAddress,
+            authenticatedEmails: profile.authenticatedEmails
+        )
+        graphIdentityVerificationCacheKey = cacheKey
+    }
+
+    private func graphIdentityCacheKey(
+        accountID: String,
+        accountName: String,
+        emailAddress: String,
+        accessToken: String
+    ) -> String {
+        let expectedEmail = MicrosoftAccountIdentityPolicy.expectedEmail(
+            accountName: accountName,
+            emailAddress: emailAddress
+        ) ?? ""
+        return "\(accountID)|\(expectedEmail)|\(accessToken.hashValue)"
+    }
+
+    private func graphTokenCacheKey(config: MailConfig, accountID: String) -> String {
         [
-            selectedAccountID,
+            accountID,
             config.clientID,
             config.tenant,
             config.scope,
@@ -5332,13 +5622,16 @@ final class MailViewModel: ObservableObject {
         ].joined(separator: "|")
     }
 
-    private func prepareIMAPConfig() async throws -> (config: IMAPConfig, refreshToken: String) {
+    private func prepareIMAPConfig(
+        binding: AccountOperationBinding
+    ) async throws -> (config: IMAPConfig, refreshToken: String) {
+        try ensureAccountOperationIsCurrent(binding)
         if imapAuthenticationMode == .password {
             return (try currentIMAPConfig(authentication: .password(imapPassword)), refreshTokenInput)
         }
 
         let oauthConfig = try currentIMAPOAuthConfig()
-        let cacheKey = imapTokenCacheKey(config: oauthConfig)
+        let cacheKey = imapTokenCacheKey(config: oauthConfig, accountID: binding.accountID)
         if let cached = imapAccessTokenCache,
            cached.key == cacheKey,
            cached.expiresAt > Date() {
@@ -5349,6 +5642,7 @@ final class MailViewModel: ObservableObject {
         }
 
         let token = try await GraphClient.exchangeRefreshToken(oauthConfig)
+        try ensureAccountOperationIsCurrent(binding)
         let rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? oauthConfig.refreshToken
         let lifetime = max(300, min(token.expiresIn ?? 3_600, 3_600))
         imapAccessTokenCache = (
@@ -5362,9 +5656,9 @@ final class MailViewModel: ObservableObject {
         )
     }
 
-    private func imapTokenCacheKey(config: MailConfig) -> String {
+    private func imapTokenCacheKey(config: MailConfig, accountID: String) -> String {
         [
-            selectedAccountID,
+            accountID,
             config.clientID,
             config.tenant,
             emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -5380,7 +5674,9 @@ final class MailViewModel: ObservableObject {
         try validateClientID(cleanClientID)
         try validateTenant(cleanTenant)
         if refreshToken.count < 40 {
-            throw MailReaderError.config("IMAP OAuth2 需要有效的 Refresh Token（长度应至少为 40 字符）")
+            throw MailReaderError.authorizationRequired(
+                "IMAP OAuth2 需要有效的 Refresh Token；请授权 Microsoft 账号"
+            )
         }
 
         return MailConfig(
@@ -5471,7 +5767,10 @@ final class MailViewModel: ObservableObject {
         refreshTokenInput = account.refreshToken
         hasRefreshToken = !account.refreshToken.isEmpty
         emailAddress = account.emailAddress
-        imapAuthenticationMode = account.imapAuthenticationMode
+        imapAuthenticationMode = MicrosoftAuthenticationPolicy.effectiveAuthenticationMode(
+            readPreference: account.readPreference,
+            configuredMode: account.imapAuthenticationMode
+        )
         imapPassword = account.imapPassword
         imapServer = account.imapServer.isEmpty ? defaultIMAPServer : account.imapServer
         imapPort = account.imapPort == 0 ? defaultIMAPPort : account.imapPort
@@ -5483,10 +5782,13 @@ final class MailViewModel: ObservableObject {
         graphConfig: MailConfig,
         refreshToken: String,
         preference: MailReadPreference,
+        accountID: String,
         verifiedEmailAddress: String? = nil
     ) throws {
+        guard selectedAccountID == accountID else {
+            throw CancellationError()
+        }
         let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
         let account = MailAccountProfile(
             id: accountID,
             name: cleanName.isEmpty ? "账号 \(accounts.count + 1)" : cleanName,
@@ -5499,7 +5801,10 @@ final class MailViewModel: ObservableObject {
             refreshToken: refreshToken,
             emailAddress: (verifiedEmailAddress ?? emailAddress)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
-            imapAuthenticationMode: imapAuthenticationMode,
+            imapAuthenticationMode: MicrosoftAuthenticationPolicy.effectiveAuthenticationMode(
+                readPreference: preference,
+                configuredMode: imapAuthenticationMode
+            ),
             imapPassword: imapPassword.trimmingCharacters(in: .whitespacesAndNewlines),
             imapServer: imapServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultIMAPServer : imapServer.trimmingCharacters(in: .whitespacesAndNewlines),
             imapPort: imapPort
@@ -5512,10 +5817,13 @@ final class MailViewModel: ObservableObject {
     private func persistCurrentAccount(
         imapConfig: IMAPConfig,
         refreshToken: String,
-        preference: MailReadPreference
+        preference: MailReadPreference,
+        accountID: String
     ) throws {
+        guard selectedAccountID == accountID else {
+            throw CancellationError()
+        }
         let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
         let account = MailAccountProfile(
             id: accountID,
             name: cleanName.isEmpty ? "账号 \(accounts.count + 1)" : cleanName,
@@ -5826,7 +6134,7 @@ struct SidebarView: View {
                             }
                         } label: {
                             Label(
-                                model.isBusy ? "正在验证..." : "保存并验证",
+                                model.configurationActionLabel,
                                 systemImage: model.isBusy ? "hourglass" : "checkmark.shield"
                             )
                                 .frame(maxWidth: .infinity)
@@ -5977,7 +6285,7 @@ private enum AccountManagerStatusFilter: String, CaseIterable, Identifiable {
         case .healthy:
             return status == .healthy
         case .needsAttention:
-            return [.expired, .permissionMismatch, .invalid, .failed].contains(status)
+            return [.authorizationRequired, .expired, .permissionMismatch, .invalid, .failed].contains(status)
         case .unchecked:
             return status == .unknown || status == .checking
         }
@@ -6195,7 +6503,7 @@ struct AccountManagerView: View {
         guard selectedCount == 1,
               let id = model.managedAccountSelection.first,
               let account = model.accounts.first(where: { $0.id == id }),
-              account.healthStatus.requiresInteractiveReauthentication else {
+              account.requiresMicrosoftInteractiveSignIn else {
             return nil
         }
         return id
@@ -6722,7 +7030,7 @@ struct AccountHealthBadge: View {
         case .checking: return .blue
         case .unknown: return .secondary
         case .permissionMismatch: return .orange
-        case .expired, .invalid, .failed: return .red
+        case .authorizationRequired, .expired, .invalid, .failed: return .red
         }
     }
 
@@ -6825,6 +7133,7 @@ struct AutomaticCredentialFields: View {
             )
             .textFieldStyle(.roundedBorder)
             if model.imapAuthenticationMode == .oauth2 {
+                MicrosoftAuthorizationStatusView()
                 SecretField(
                     placeholder: "Refresh Token",
                     text: $model.refreshTokenInput,
@@ -6844,6 +7153,19 @@ struct GraphCredentialFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("认证方式")
+                Spacer(minLength: 0)
+                Text(IMAPAuthenticationMode.oauth2.label)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+            }
+            TextField("邮箱地址（授权后自动核对）", text: $model.emailAddress)
+                .textFieldStyle(.roundedBorder)
+            MicrosoftAuthorizationStatusView()
             SecretField(
                 placeholder: "Refresh Token",
                 text: $model.refreshTokenInput,
@@ -6869,6 +7191,7 @@ struct IMAPCredentialFields: View {
             TextField("邮箱地址", text: $model.emailAddress)
                 .textFieldStyle(.roundedBorder)
             if model.imapAuthenticationMode == .oauth2 {
+                MicrosoftAuthorizationStatusView()
                 SecretField(
                     placeholder: "Refresh Token",
                     text: $model.refreshTokenInput,
@@ -6880,6 +7203,28 @@ struct IMAPCredentialFields: View {
                 IMAPPasswordCredentialField()
             }
         }
+    }
+}
+
+struct MicrosoftAuthorizationStatusView: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: model.requiresMicrosoftSignInBeforeSaving
+                  ? "exclamationmark.circle.fill"
+                  : "checkmark.circle.fill")
+                .foregroundStyle(model.requiresMicrosoftSignInBeforeSaving ? Color.orange : Color.green)
+            Text("Microsoft 授权：\(model.microsoftAuthorizationStatusLabel)")
+                .font(.caption.weight(.medium))
+            Spacer(minLength: 0)
+            if model.requiresMicrosoftSignInBeforeSaving {
+                Text("点击下方“授权 Microsoft”")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
