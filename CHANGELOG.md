@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bound every interactive Microsoft authorization to the selected local account, verified the signed-in `/me` identity before storing tokens, preferred the intended account when opening Cloak Picker, and persisted account selection immediately so relaunches cannot jump back to another mailbox.
 - Tightened the reauthorization split control so the Cloak Picker primary action and system-browser fallback no longer render as a stretched empty menu.
 - Replaced bare Chromium reauthorization with a searchable Cloak Picker account selector; the primary reauthorization button now opens that selector directly, while the system browser remains only in the fallback menu.
 - Made the `0600` local credential file the default and added one global opt-in macOS Keychain switch that transactionally migrates every account into one Keychain bundle.

@@ -170,14 +170,53 @@ struct NativeMailReaderLogicTests {
         )
         try expect(
             MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: "https://graph.microsoft.com/Mail.Read")
-                == "https://graph.microsoft.com/Mail.Read offline_access",
-            "设备授权必须申请 refresh token"
+                == "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read offline_access",
+            "设备授权必须申请 refresh token 和最小的当前用户资料读取权限"
         )
         try expect(
             MicrosoftAuthenticationPolicy.deviceAuthorizationScope(
                 graphScope: "https://graph.microsoft.com/Mail.Read offline_access"
-            ) == "https://graph.microsoft.com/Mail.Read offline_access",
-            "设备授权不能重复追加 offline_access"
+            ) == "https://graph.microsoft.com/Mail.Read offline_access https://graph.microsoft.com/User.Read",
+            "设备授权不能重复追加 offline_access，并且必须补充 User.Read"
+        )
+        try expect(
+            MicrosoftAccountIdentityPolicy.decision(
+                accountName: "target-account@example.com",
+                emailAddress: "wrong-account@example.com",
+                authenticatedEmails: ["wrong-account@example.com"]
+            ) == .mismatch(
+                expected: "target-account@example.com",
+                authenticated: "wrong-account@example.com"
+            ),
+            "账号名称与旧邮箱串号时，授权必须以账号名称为目标并拒绝错误 Microsoft 身份"
+        )
+        let signInBinding = MicrosoftSignInBinding(
+            accountID: "angela-account",
+            accountName: "target-account@example.com",
+            emailAddress: "wrong-account@example.com"
+        )
+        try expect(
+            signInBinding.isStillSelected(accountID: "angela-account")
+                && !signInBinding.isStillSelected(accountID: "sydney-account"),
+            "授权结果必须只允许写回启动授权时绑定的账号 ID"
+        )
+        let signedInProfile = GraphUserProfile(
+            mail: "target-account@example.com",
+            userPrincipalName: "TARGET-ACCOUNT@EXAMPLE.COM"
+        )
+        try expect(
+            signedInProfile.authenticatedEmails == ["target-account@example.com"],
+            "Microsoft 当前用户资料必须提取、规范化并去重可验证邮箱"
+        )
+        try expect(
+            signInBinding.identityDecision(authenticatedEmails: signedInProfile.authenticatedEmails)
+                == .matched(email: "target-account@example.com"),
+            "登录邮箱与目标账号一致时才允许继续保存授权"
+        )
+        try expect(
+            signInBinding.identityDecision(authenticatedEmails: [])
+                == .missingAuthenticatedEmail(expected: "target-account@example.com"),
+            "Microsoft 未返回可核对邮箱时必须熔断授权保存"
         )
         try expect(
             MicrosoftAuthenticationPolicy.trustedVerificationURL("https://microsoft.com/devicelogin") != nil,
@@ -199,6 +238,13 @@ struct NativeMailReaderLogicTests {
         try expect(
             CloakPickerPolicy.normalizedAccountName("account@example.com") == "account@example.com",
             "Cloak Picker 账号名必须接受现有邮箱式名称"
+        )
+        try expect(
+            CloakPickerPolicy.suggestedAccountName(
+                accountName: "target-account@example.com",
+                emailAddress: "wrong-account@example.com"
+            ) == "target-account@example.com",
+            "Cloak Picker 必须优先使用目标账号名称，不能继续打开已串号的邮箱资料目录"
         )
         try expect(
             CloakPickerPolicy.normalizedAccountName("../escape") == nil,
@@ -522,6 +568,17 @@ struct NativeMailReaderLogicTests {
             accounts: storageAccounts
         )
         try defaultStorage.saveAccountState(storagePayload)
+        let selectionModel = await MainActor.run {
+            MailViewModel(store: defaultStorage)
+        }
+        await MainActor.run {
+            selectionModel.selectAccount(id: storageAccounts[1].id)
+        }
+        let persistedSelectionState = try defaultStorage.loadAccountState()
+        try expect(
+            persistedSelectionState.selectedAccountID == storageAccounts[1].id,
+            "切换账号必须立即持久化，授权期间重启后不能回到另一个账号"
+        )
         try expect(defaultStorage.credentialStorageMode == .localFile, "新安装必须默认使用本地文件")
         try expect(
             untouchedKeychainVault.totalOperationCount == 0,

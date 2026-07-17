@@ -547,6 +547,22 @@ struct GraphMessagesResponse: Decodable, Sendable {
     }
 }
 
+struct GraphUserProfile: Decodable, Sendable {
+    let mail: String?
+    let userPrincipalName: String?
+
+    var authenticatedEmails: [String] {
+        var seen: Set<String> = []
+        return [mail, userPrincipalName].compactMap { $0 }.compactMap { value in
+            guard let normalized = AccountImportParser.normalizedEmail(value),
+                  seen.insert(normalized).inserted else {
+                return nil
+            }
+            return normalized
+        }
+    }
+}
+
 struct GraphMessage: Decodable, Sendable {
     let id: String?
     let receivedDateTime: String?
@@ -686,6 +702,56 @@ enum DeviceAuthorizationPollingDisposition: Equatable, Sendable {
     case fatal
 }
 
+enum MicrosoftAccountIdentityDecision: Equatable, Sendable {
+    case matched(email: String)
+    case mismatch(expected: String, authenticated: String?)
+    case missingAuthenticatedEmail(expected: String?)
+}
+
+struct MicrosoftAccountIdentityPolicy {
+    static func expectedEmail(accountName: String, emailAddress: String) -> String? {
+        AccountImportParser.normalizedEmail(accountName)
+            ?? AccountImportParser.normalizedEmail(emailAddress)
+    }
+
+    static func decision(
+        accountName: String,
+        emailAddress: String,
+        authenticatedEmails: [String]
+    ) -> MicrosoftAccountIdentityDecision {
+        let expected = expectedEmail(accountName: accountName, emailAddress: emailAddress)
+        let authenticated = authenticatedEmails.compactMap(AccountImportParser.normalizedEmail)
+        guard let firstAuthenticated = authenticated.first else {
+            return .missingAuthenticatedEmail(expected: expected)
+        }
+        guard let expected else {
+            return .matched(email: firstAuthenticated)
+        }
+        guard authenticated.contains(expected) else {
+            return .mismatch(expected: expected, authenticated: firstAuthenticated)
+        }
+        return .matched(email: expected)
+    }
+}
+
+struct MicrosoftSignInBinding: Equatable, Sendable {
+    let accountID: String
+    let accountName: String
+    let emailAddress: String
+
+    func isStillSelected(accountID currentAccountID: String) -> Bool {
+        accountID == currentAccountID
+    }
+
+    func identityDecision(authenticatedEmails: [String]) -> MicrosoftAccountIdentityDecision {
+        MicrosoftAccountIdentityPolicy.decision(
+            accountName: accountName,
+            emailAddress: emailAddress,
+            authenticatedEmails: authenticatedEmails
+        )
+    }
+}
+
 struct MicrosoftAuthenticationPolicy {
     private static let passwordUnsupportedServers: Set<String> = [
         "outlook.office365.com",
@@ -701,6 +767,10 @@ struct MicrosoftAuthenticationPolicy {
         var scopes = graphScope
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
+        let userReadScope = "https://graph.microsoft.com/User.Read"
+        if !scopes.contains(where: { $0.caseInsensitiveCompare(userReadScope) == .orderedSame }) {
+            scopes.append(userReadScope)
+        }
         if !scopes.contains(where: { $0.caseInsensitiveCompare("offline_access") == .orderedSame }) {
             scopes.append("offline_access")
         }
@@ -759,6 +829,17 @@ struct CloakPickerAccount: Identifiable, Hashable, Sendable {
 
 struct CloakPickerPolicy {
     static let pickerBundleIdentifier = "local.cloak.picker"
+
+    static func suggestedAccountName(accountName: String, emailAddress: String) -> String? {
+        for candidate in [accountName, emailAddress] {
+            guard AccountImportParser.normalizedEmail(candidate) != nil,
+                  let normalized = normalizedAccountName(candidate) else {
+                continue
+            }
+            return normalized
+        }
+        return nil
+    }
 
     static func normalizedAccountName(_ rawValue: String?) -> String? {
         guard let rawValue else {
@@ -2773,6 +2854,32 @@ struct GraphClient {
         throw MailReaderError.authentication("Microsoft 登录验证码已过期，请重新登录。")
     }
 
+    static func signedInUserProfile(accessToken: String) async throws -> GraphUserProfile {
+        var components = URLComponents(string: "\(graphBaseURL)/me")!
+        components.queryItems = [
+            URLQueryItem(name: "$select", value: "mail,userPrincipalName")
+        ]
+        guard let url = components.url else {
+            throw MailReaderError.api("无法生成 Microsoft 当前用户资料 URL")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let data = try await requestData(request)
+        let profile: GraphUserProfile
+        do {
+            profile = try JSONDecoder().decode(GraphUserProfile.self, from: data)
+        } catch {
+            throw MailReaderError.api("Microsoft 当前用户资料响应结构不符合预期")
+        }
+        guard !profile.authenticatedEmails.isEmpty else {
+            throw MailReaderError.authentication("Microsoft 当前用户资料没有可核对的邮箱地址，本次授权未保存。")
+        }
+        return profile
+    }
+
     static func listMessages(
         accessToken: String,
         folder: String,
@@ -3868,9 +3975,17 @@ final class MailViewModel: ObservableObject {
     private var isAutomaticRefreshActive = false
     private var isAutomaticRefreshBlocked = false
 
-    init() {
+    convenience init() {
         do {
-            store = try ConfigStore()
+            self.init(store: try ConfigStore())
+        } catch {
+            fatalError(error.localizedDescription)
+        }
+    }
+
+    init(store: ConfigStore) {
+        self.store = store
+        do {
             credentialStorageMode = store.credentialStorageMode
             try store.ensureFiles()
             loadStoredValues()
@@ -3931,14 +4046,20 @@ final class MailViewModel: ObservableObject {
     }
 
     var currentCloakAccountSuggestion: String? {
-        CloakPickerPolicy.normalizedAccountName(emailAddress)
+        CloakPickerPolicy.suggestedAccountName(
+            accountName: accountName,
+            emailAddress: emailAddress
+        )
     }
 
     func cloakAccountSuggestion(forManagedAccountID id: String) -> String? {
         guard let account = accounts.first(where: { $0.id == id }) else {
             return nil
         }
-        return CloakPickerPolicy.normalizedAccountName(account.emailAddress)
+        return CloakPickerPolicy.suggestedAccountName(
+            accountName: account.name,
+            emailAddress: account.emailAddress
+        )
     }
 
     private var selectedAccount: MailAccountProfile? {
@@ -4017,6 +4138,11 @@ final class MailViewModel: ObservableObject {
         imapAccessTokenCache = nil
         isAutomaticRefreshBlocked = false
         statusText = "已切换账号: \(account.displayName)"
+        do {
+            try persistAccountState()
+        } catch {
+            errorMessage = "账号已切换，但本机选择保存失败：\(error.localizedDescription)"
+        }
         if refreshIfActive && isAutomaticRefreshActive {
             refreshMessagesIfConfigured()
         }
@@ -4499,6 +4625,11 @@ final class MailViewModel: ObservableObject {
         microsoftSignInPrompt = nil
         statusText = "正在向 Microsoft 申请登录验证码..."
         let authorizationScope = MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: cleanScope)
+        let signInBinding = MicrosoftSignInBinding(
+            accountID: selectedAccountID,
+            accountName: accountName,
+            emailAddress: emailAddress
+        )
         let signInID = UUID()
         microsoftSignInID = signInID
 
@@ -4562,8 +4693,29 @@ final class MailViewModel: ObservableObject {
                     throw MailReaderError.authentication("Microsoft 登录未返回 Refresh Token")
                 }
 
+                self.statusText = "Microsoft 登录成功，正在核对账号身份..."
+                let profile = try await GraphClient.signedInUserProfile(accessToken: token.accessToken)
+                guard self.microsoftSignInID == signInID,
+                      signInBinding.isStillSelected(accountID: self.selectedAccountID) else {
+                    throw CancellationError()
+                }
+                let verifiedEmail: String
+                switch signInBinding.identityDecision(authenticatedEmails: profile.authenticatedEmails) {
+                case .matched(let email):
+                    verifiedEmail = email
+                case .mismatch(let expected, let authenticated):
+                    let actual = authenticated ?? "无法识别"
+                    throw MailReaderError.authentication(
+                        "Microsoft 账号不匹配：当前记录是 \(expected)，网页登录的是 \(actual)。本次授权未保存，请切换到正确账号后重试。"
+                    )
+                case .missingAuthenticatedEmail:
+                    throw MailReaderError.authentication(
+                        "Microsoft 当前用户资料没有可核对的邮箱地址，本次授权未保存。"
+                    )
+                }
+
                 let loadStartedAt = Date()
-                self.statusText = "Microsoft 登录成功，正在读取邮件..."
+                self.statusText = "账号身份核对成功，正在读取邮件..."
                 let loadedMessages = try await GraphClient.listMessages(
                     accessToken: token.accessToken,
                     folder: self.normalizedGraphFolder(),
@@ -4575,6 +4727,9 @@ final class MailViewModel: ObservableObject {
                 )
                 guard self.microsoftSignInID == signInID else {
                     return
+                }
+                guard signInBinding.isStillSelected(accountID: self.selectedAccountID) else {
+                    throw CancellationError()
                 }
 
                 let graphConfig = MailConfig(
@@ -4601,7 +4756,8 @@ final class MailViewModel: ObservableObject {
                 try self.persistCurrentAccount(
                     graphConfig: graphConfig,
                     refreshToken: refreshToken,
-                    preference: .graph
+                    preference: .graph,
+                    verifiedEmailAddress: verifiedEmail
                 )
                 try self.recordSelectedAccountSuccess(messageCount: loadedMessages.count)
 
@@ -4613,7 +4769,7 @@ final class MailViewModel: ObservableObject {
                 self.statusText = self.messageLoadStatus(
                     outcome,
                     startedAt: loadStartedAt,
-                    prefix: "Microsoft 登录和 Mail.Read 验证成功"
+                    prefix: "Microsoft 登录、账号身份和 Mail.Read 验证成功"
                 )
             } catch is CancellationError {
                 if self.microsoftSignInID == signInID {
@@ -4625,7 +4781,7 @@ final class MailViewModel: ObservableObject {
                     self.dismissMicrosoftSignInPrompt()
                     self.errorMessage = error.localizedDescription
                     self.isAutomaticRefreshBlocked = true
-                    self.statusText = "Microsoft 登录未完成；请检查 Client ID 或重新尝试"
+                    self.statusText = "Microsoft 登录未完成；本次授权未保存"
                 }
             }
             if self.microsoftSignInID == signInID {
@@ -5326,7 +5482,8 @@ final class MailViewModel: ObservableObject {
     private func persistCurrentAccount(
         graphConfig: MailConfig,
         refreshToken: String,
-        preference: MailReadPreference
+        preference: MailReadPreference,
+        verifiedEmailAddress: String? = nil
     ) throws {
         let cleanName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         let accountID = selectedAccountID.isEmpty ? UUID().uuidString : selectedAccountID
@@ -5340,7 +5497,8 @@ final class MailViewModel: ObservableObject {
             scope: graphConfig.scope,
             clientSecret: runtimeCredential(graphConfig.clientSecret ?? ""),
             refreshToken: refreshToken,
-            emailAddress: emailAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+            emailAddress: (verifiedEmailAddress ?? emailAddress)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
             imapAuthenticationMode: imapAuthenticationMode,
             imapPassword: imapPassword.trimmingCharacters(in: .whitespacesAndNewlines),
             imapServer: imapServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultIMAPServer : imapServer.trimmingCharacters(in: .whitespacesAndNewlines),
