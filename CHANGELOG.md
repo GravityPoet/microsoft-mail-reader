@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Routed first-time and missing-token Microsoft authorization through the same Cloak Picker account selector as reauthorization, and explicitly launched the selected isolated Cloak profile instead of falling back to the last-used browser.
 - Made missing Refresh Tokens an explicit “needs authorization” state, kept Graph authentication visibly fixed to OAuth2, showed the mailbox identity and authorization status consistently, and changed the primary action to “Authorize Microsoft” when interaction is required.
 - Bound every asynchronous single-account read and validation to its originating account and operation, canceling stale work on account switches and rejecting late results before they can overwrite another account's email, token, health, or message cache.
 - Verify the signed-in Microsoft `/me` identity before every Graph mailbox read, including batch operations, so a previously misbound token cannot display another mailbox under the selected local account.

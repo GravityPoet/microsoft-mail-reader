@@ -109,9 +109,19 @@ enum MicrosoftSignInBrowser: String, Codable, CaseIterable, Identifiable, Sendab
     }
 }
 
-struct AccountReauthorizationOpenPolicy {
+struct MicrosoftAuthorizationOpenPolicy {
     static let primaryBrowser = MicrosoftSignInBrowser.cloakPicker
     static let fallbackBrowsers = [MicrosoftSignInBrowser.systemDefault]
+
+    static func shouldChooseCloakAccount(requiresInteractiveSignIn: Bool) -> Bool {
+        requiresInteractiveSignIn && primaryBrowser == .cloakPicker
+    }
+
+    static func browserForSelectedCloakAccount(
+        _ accountName: String?
+    ) -> MicrosoftSignInBrowser? {
+        accountName == nil ? nil : .cloakPicker
+    }
 }
 
 enum AccountHealthStatus: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -4183,8 +4193,9 @@ final class MailViewModel: ObservableObject {
     }
 
     var shouldChooseCloakAccountBeforeSaving: Bool {
-        microsoftSignInBrowser == .cloakPicker
-            && requiresMicrosoftSignInBeforeSaving
+        MicrosoftAuthorizationOpenPolicy.shouldChooseCloakAccount(
+            requiresInteractiveSignIn: requiresMicrosoftSignInBeforeSaving
+        )
     }
 
     var currentCloakAccountSuggestion: String? {
@@ -4685,7 +4696,12 @@ final class MailViewModel: ObservableObject {
         }
         if requiresMicrosoftSignInBeforeSaving {
             imapAuthenticationMode = .oauth2
-            startMicrosoftSignIn(cloakAccountName: cloakAccountName)
+            startMicrosoftSignIn(
+                browser: MicrosoftAuthorizationOpenPolicy.browserForSelectedCloakAccount(
+                    cloakAccountName
+                ),
+                cloakAccountName: cloakAccountName
+            )
             return
         }
 
@@ -6514,7 +6530,7 @@ struct AccountManagerView: View {
     }
 
     private func reauthorize(
-        using browser: MicrosoftSignInBrowser = AccountReauthorizationOpenPolicy.primaryBrowser
+        using browser: MicrosoftSignInBrowser = MicrosoftAuthorizationOpenPolicy.primaryBrowser
     ) {
         let selectedBrowser = browser
         if selectedBrowser == .cloakPicker {
@@ -6721,7 +6737,7 @@ struct AccountManagerView: View {
                         .acceptsFirstMouse()
                         .help("先选择 Cloak Picker 隔离账号，再重新登录 Microsoft")
                         Menu {
-                            ForEach(AccountReauthorizationOpenPolicy.fallbackBrowsers) { browser in
+                            ForEach(MicrosoftAuthorizationOpenPolicy.fallbackBrowsers) { browser in
                                 Button {
                                     reauthorize(using: browser)
                                 } label: {

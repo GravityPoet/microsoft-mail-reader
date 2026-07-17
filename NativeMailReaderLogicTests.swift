@@ -340,9 +340,27 @@ struct NativeMailReaderLogicTests {
             "重新授权必须提供默认浏览器和 Cloak Picker 账号选项"
         )
         try expect(
-            AccountReauthorizationOpenPolicy.primaryBrowser == .cloakPicker
-                && AccountReauthorizationOpenPolicy.fallbackBrowsers == [.systemDefault],
-            "重新授权主按钮必须直接打开 Cloak Picker 账号选择器，系统默认浏览器只能作为备用入口"
+            MicrosoftAuthorizationOpenPolicy.primaryBrowser == .cloakPicker
+                && MicrosoftAuthorizationOpenPolicy.fallbackBrowsers == [.systemDefault],
+            "所有 Microsoft 授权主入口必须直接打开 Cloak Picker 账号选择器，系统默认浏览器只能作为备用入口"
+        )
+        try expect(
+            MicrosoftAuthorizationOpenPolicy.shouldChooseCloakAccount(
+                requiresInteractiveSignIn: true
+            ),
+            "缺少 Refresh Token 时，授权 Microsoft 必须先选择 Cloak Picker 账号"
+        )
+        try expect(
+            !MicrosoftAuthorizationOpenPolicy.shouldChooseCloakAccount(
+                requiresInteractiveSignIn: false
+            ),
+            "已有有效授权时，保存并验证不应无故弹出 Cloak Picker 账号选择器"
+        )
+        try expect(
+            MicrosoftAuthorizationOpenPolicy.browserForSelectedCloakAccount(
+                "selected@example.com"
+            ) == .cloakPicker,
+            "选择 Cloak Picker 账号后必须显式使用 Cloak 浏览器启动授权"
         )
         try expect(
             CloakPickerPolicy.normalizedAccountName("account@example.com") == "account@example.com",
