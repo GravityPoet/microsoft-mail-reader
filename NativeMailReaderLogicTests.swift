@@ -124,9 +124,68 @@ struct NativeMailReaderLogicTests {
             ),
             "Graph 账号已有有效 Refresh Token 时不应重复要求授权"
         )
+        let previouslyRejectedToken = "synthetic-rejected-token-" + String(repeating: "r", count: 48)
+        let replacementToken = "synthetic-replacement-token-" + String(repeating: "n", count: 48)
+        try expect(
+            !MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                healthStatus: .authorizationRequired,
+                readPreference: .graph,
+                authenticationMode: .oauth2,
+                server: "outlook.office365.com",
+                storedRefreshToken: "",
+                enteredRefreshToken: replacementToken
+            ),
+            "此前缺少 Token 的账号填入 Refresh Token 后必须先验证，不能继续强制授权"
+        )
+        try expect(
+            !MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                healthStatus: .expired,
+                readPreference: .graph,
+                authenticationMode: .oauth2,
+                server: "outlook.office365.com",
+                storedRefreshToken: previouslyRejectedToken,
+                enteredRefreshToken: replacementToken
+            ),
+            "替换已失效 Token 后必须先验证新 Token"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+                healthStatus: .expired,
+                readPreference: .graph,
+                authenticationMode: .oauth2,
+                server: "outlook.office365.com",
+                storedRefreshToken: previouslyRejectedToken,
+                enteredRefreshToken: previouslyRejectedToken
+            ),
+            "未更换的已失效 Token 必须继续要求重新授权"
+        )
         try expect(
             MicrosoftAuthenticationPolicy.authorizationStatusLabel(refreshToken: "") == "需要授权",
             "空 Refresh Token 必须明确显示需要授权"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.authorizationStatusLabel(
+                healthStatus: .authorizationRequired,
+                storedRefreshToken: "",
+                enteredRefreshToken: replacementToken
+            ) == "待验证",
+            "需要授权状态下填入新 Token 后必须显示待验证，不能继续显示需要授权"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.authorizationStatusLabel(
+                healthStatus: .expired,
+                storedRefreshToken: previouslyRejectedToken,
+                enteredRefreshToken: replacementToken
+            ) == "待验证",
+            "替换失效 Token 后授权状态必须显示待验证"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.authorizationStatusLabel(
+                healthStatus: .expired,
+                storedRefreshToken: previouslyRejectedToken,
+                enteredRefreshToken: previouslyRejectedToken
+            ) == "需要重新授权",
+            "仍使用已失效 Token 时必须明确显示需要重新授权"
         )
         try expect(
             MicrosoftAuthenticationPolicy.authorizationStatusLabel(
@@ -550,6 +609,22 @@ struct NativeMailReaderLogicTests {
         func syntheticImportLine(_ index: Int) -> String {
             "user\(index)@example.com----synthetic-password-\(index)----\(syntheticClientID)----\(syntheticToken(index))"
         }
+
+        let eightHyphenImportPreview = AccountImportParser.preview(
+            text: "variant@example.com--------synthetic-password----\(syntheticClientID)----\(syntheticToken(81))",
+            existingAccounts: []
+        )
+        try expect(
+            eightHyphenImportPreview.uniqueValidCount == 1
+                && eightHyphenImportPreview.invalidCount == 0,
+            "导入器必须接受邮箱后八横线、其余字段四横线的四段凭据格式"
+        )
+        try expect(
+            eightHyphenImportPreview.rows.first?.credential?.password == "synthetic-password"
+                && eightHyphenImportPreview.rows.first?.credential?.clientID == syntheticClientID
+                && eightHyphenImportPreview.rows.first?.credential?.refreshToken == syntheticToken(81),
+            "八横线兼容格式必须准确拆分密码、Client ID 与 Refresh Token"
+        )
 
         var importLines = ["卡密导出", ""]
         importLines.append(contentsOf: (1...8).map(syntheticImportLine))

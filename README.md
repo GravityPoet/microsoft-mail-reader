@@ -12,9 +12,9 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 
 - Native macOS SwiftUI app window.
 - Searchable, filterable, multi-select account manager for batch validation, batch mail reads, local deletion, and credential export.
-- TXT paste/file import with preview for `邮箱----密码----client_id----refresh_token`, including invalid, duplicate, existing, and new-account classification.
+- TXT paste/file import with preview for `邮箱----密码----client_id----refresh_token` and the compatible `邮箱--------密码----client_id----refresh_token` variant, including invalid, duplicate, existing, and new-account classification.
 - Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
-- Built-in Microsoft device-code sign-in with an explicit authorization status; when a refresh token is missing, the primary action becomes **Authorize Microsoft**.
+- Built-in Microsoft device-code sign-in with an explicit authorization status; a newly entered or replaced refresh token is validated first, and the primary action becomes **Authorize Microsoft** only when a token is missing or the stored grant is known to require interaction.
 - Per-account operation binding and Microsoft `/me` identity verification prevent late requests or misbound tokens from displaying or saving another mailbox under the selected account.
 - Reauthorization can open the Microsoft device-login page in the system default browser or a selected Cloak Picker isolated account.
 - Automatic native read routing: reuse the last successful mode, fall back only for permission mismatches, and keep Graph/IMAP overrides in Advanced Settings.

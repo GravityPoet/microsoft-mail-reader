@@ -905,20 +905,70 @@ struct MicrosoftAuthenticationPolicy {
         )
     }
 
+    static func requiresInteractiveSignIn(
+        healthStatus: AccountHealthStatus?,
+        readPreference: MailReadPreference,
+        authenticationMode: IMAPAuthenticationMode,
+        server: String,
+        storedRefreshToken: String,
+        enteredRefreshToken: String
+    ) -> Bool {
+        let enteredToken = enteredRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if requiresInteractiveSignIn(
+            readPreference: readPreference,
+            authenticationMode: authenticationMode,
+            server: server,
+            refreshToken: enteredToken
+        ) {
+            return true
+        }
+
+        let storedToken = storedRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enteredToken != storedToken {
+            return false
+        }
+        return healthStatus == .expired || healthStatus == .permissionMismatch
+    }
+
     static func authorizationStatusLabel(refreshToken: String) -> String {
         hasUsableRefreshToken(refreshToken) ? "已保存" : "需要授权"
+    }
+
+    static func authorizationStatusLabel(
+        healthStatus: AccountHealthStatus?,
+        storedRefreshToken: String,
+        enteredRefreshToken: String
+    ) -> String {
+        let enteredToken = enteredRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasUsableRefreshToken(enteredToken) else {
+            return "需要授权"
+        }
+
+        let storedToken = storedRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enteredToken != storedToken || healthStatus == .authorizationRequired {
+            return "待验证"
+        }
+        switch healthStatus {
+        case .expired:
+            return "需要重新授权"
+        case .permissionMismatch:
+            return "需要补充授权"
+        default:
+            return "已保存"
+        }
     }
 }
 
 extension MailAccountProfile {
     var requiresMicrosoftInteractiveSignIn: Bool {
-        healthStatus.requiresInteractiveReauthentication
-            || MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
-                readPreference: readPreference,
-                authenticationMode: imapAuthenticationMode,
-                server: imapServer,
-                refreshToken: refreshToken
-            )
+        MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+            healthStatus: healthStatus,
+            readPreference: readPreference,
+            authenticationMode: imapAuthenticationMode,
+            server: imapServer,
+            storedRefreshToken: refreshToken,
+            enteredRefreshToken: refreshToken
+        )
     }
 }
 
@@ -1662,21 +1712,32 @@ struct AccountImportParser {
                 break
             }
 
-            let components = line.components(separatedBy: "----")
-            guard components.count >= 4 else {
+            guard let firstSeparator = line.range(of: "----") else {
                 rows.append(invalidRow(lineNumber: lineNumber, emailAddress: "", reason: "应包含邮箱、密码、Client ID、Refresh Token 四段"))
                 continue
             }
-            let emailAddress = components[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let password = components[1]
-            let clientID = components[2].trimmingCharacters(in: .whitespacesAndNewlines)
-            let refreshToken = components.dropFirst(3).joined(separator: "----").trimmingCharacters(in: .whitespacesAndNewlines)
+            let emailAddress = line[..<firstSeparator.lowerBound]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var remainingStart = firstSeparator.upperBound
+            if line[remainingStart...].hasPrefix("----") {
+                remainingStart = line.index(remainingStart, offsetBy: 4)
+            }
+            let credentialComponents = line[remainingStart...].components(separatedBy: "----")
+            guard credentialComponents.count >= 3 else {
+                rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "应包含邮箱、密码、Client ID、Refresh Token 四段"))
+                continue
+            }
+            let mailboxCredential = credentialComponents[0]
+            let clientID = credentialComponents[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let refreshToken = credentialComponents.dropFirst(2)
+                .joined(separator: "----")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
 
             guard let normalized = normalizedEmail(emailAddress) else {
                 rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "邮箱地址格式不正确"))
                 continue
             }
-            guard validSecret(password, maximumLength: 4_096), !password.isEmpty else {
+            guard validSecret(mailboxCredential, maximumLength: 4_096), !mailboxCredential.isEmpty else {
                 rows.append(invalidRow(lineNumber: lineNumber, emailAddress: emailAddress, reason: "密码为空、过长或包含控制字符"))
                 continue
             }
@@ -1692,7 +1753,7 @@ struct AccountImportParser {
 
             let credential = ImportedAccountCredential(
                 emailAddress: emailAddress,
-                password: password,
+                password: mailboxCredential,
                 clientID: clientID,
                 refreshToken: refreshToken
             )
@@ -4158,31 +4219,22 @@ final class MailViewModel: ObservableObject {
     }
 
     var requiresMicrosoftSignInBeforeSaving: Bool {
-        selectedAccount?.healthStatus.requiresInteractiveReauthentication == true
-            || MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
-                readPreference: readPreference,
-                authenticationMode: effectiveAuthenticationMode,
-                server: imapServer,
-                refreshToken: refreshTokenInput
-            )
+        MicrosoftAuthenticationPolicy.requiresInteractiveSignIn(
+            healthStatus: selectedAccount?.healthStatus,
+            readPreference: readPreference,
+            authenticationMode: effectiveAuthenticationMode,
+            server: imapServer,
+            storedRefreshToken: selectedAccount?.refreshToken ?? "",
+            enteredRefreshToken: refreshTokenInput
+        )
     }
 
     var microsoftAuthorizationStatusLabel: String {
-        if !MicrosoftAuthenticationPolicy.hasUsableRefreshToken(refreshTokenInput) {
-            return "需要授权"
-        }
-        switch selectedAccount?.healthStatus {
-        case .expired:
-            return "需要重新授权"
-        case .permissionMismatch:
-            return "需要补充授权"
-        case .authorizationRequired:
-            return "需要授权"
-        default:
-            return MicrosoftAuthenticationPolicy.authorizationStatusLabel(
-                refreshToken: refreshTokenInput
-            )
-        }
+        MicrosoftAuthenticationPolicy.authorizationStatusLabel(
+            healthStatus: selectedAccount?.healthStatus,
+            storedRefreshToken: selectedAccount?.refreshToken ?? "",
+            enteredRefreshToken: refreshTokenInput
+        )
     }
 
     var configurationActionLabel: String {
@@ -6863,7 +6915,7 @@ struct AccountImportView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("批量导入账号")
                             .font(.title2.weight(.semibold))
-                        Text("格式：邮箱----密码----client_id----refresh_token")
+                        Text("格式：邮箱----密码----client_id----refresh_token（兼容邮箱后八横线）")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
