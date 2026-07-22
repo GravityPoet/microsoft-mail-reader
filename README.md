@@ -13,6 +13,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 - Native macOS SwiftUI app window.
 - Searchable, filterable, multi-select account manager for batch validation, batch mail reads, local deletion, and credential export.
 - TXT paste/file import with preview for `邮箱----密码----client_id----refresh_token` and the compatible `邮箱--------密码----client_id----refresh_token` variant, including invalid, duplicate, existing, and new-account classification.
+- One-click **Paste full credential and read** action in the main sidebar: it recognizes one four-part clipboard record, verifies the Microsoft mailbox identity, loads mail, and only then saves the new or updated local account.
 - Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
 - Built-in Microsoft device-code sign-in with an explicit authorization status; a newly entered or replaced refresh token is validated first, and the primary action becomes **Authorize Microsoft** only when a token is missing or the stored grant is known to require interaction.
 - Per-account operation binding and Microsoft `/me` identity verification prevent late requests or misbound tokens from displaying or saving another mailbox under the selected account.
@@ -129,6 +130,8 @@ open "/Applications/Microsoft Mail Reader.app"
 The native app defaults to automatic routing. OAuth2 accounts reuse the last successful protocol and switch only when Microsoft reports that the required mail permission is unavailable. Password authentication always uses IMAP. An email address is optional for Graph but required before automatic mode can fall back to IMAP.
 
 To manage accounts in bulk, click **Manage** beside the account picker. Import accepts a TXT file or clipboard text and shows only email addresses and classification results before committing. Batch tasks run with bounded concurrency, keep one account failure from stopping the others, and save rotated Refresh Tokens per account. Credential storage is selected once for all accounts; it is not configured account by account. **Delete local records** never changes server mail or the Microsoft account. **Export credentials** is an explicit plaintext export and writes the selected file with `0600` permissions.
+
+For a single account, copy the complete `邮箱----密码----client_id----refresh_token` line and click **粘贴整串并读取** in the main sidebar (or press `⌘⇧V`). The app keeps the candidate credentials in memory, checks that the Token belongs to the pasted email address, reads the mailbox, and saves the account only after that succeeds. Existing stored credentials remain unchanged if recognition, validation, identity matching, or mail loading fails.
 
 To add a Microsoft account without manually creating a refresh token:
 

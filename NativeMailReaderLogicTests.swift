@@ -657,6 +657,95 @@ struct NativeMailReaderLogicTests {
         try expect(!previewDescription.contains("synthetic-password"), "导入预览的调试文本不得暴露密码")
         try expect(!previewDescription.contains("synthetic-refresh-token"), "导入预览的调试文本不得暴露 Refresh Token")
 
+        let smartNewPlan = try AccountSmartPastePlanner.plan(
+            text: syntheticImportLine(9),
+            existingAccounts: [existingImportAccount],
+            idFactory: { "smart-paste-new" }
+        )
+        try expect(!smartNewPlan.replacesExisting, "智能粘贴必须识别新账号")
+        try expect(
+            smartNewPlan.account.id == "smart-paste-new"
+                && smartNewPlan.account.emailAddress == "user9@example.com"
+                && smartNewPlan.account.clientID == syntheticClientID
+                && smartNewPlan.account.imapPassword == "synthetic-password-9"
+                && smartNewPlan.account.refreshToken == syntheticToken(9),
+            "智能粘贴必须一次识别邮箱、密码、Client ID 与 Refresh Token"
+        )
+        let smartPlanDescription = String(reflecting: smartNewPlan)
+        try expect(!smartPlanDescription.contains("synthetic-password"), "智能粘贴计划的调试文本不得暴露密码")
+        try expect(!smartPlanDescription.contains("synthetic-refresh-token"), "智能粘贴计划的调试文本不得暴露 Refresh Token")
+
+        let blankSmartPasteAccount = MailAccountProfile(
+            id: "blank-smart-paste-account",
+            name: "默认账号",
+            clientID: syntheticClientID,
+            tenant: "common",
+            scope: "https://graph.microsoft.com/Mail.Read",
+            clientSecret: "",
+            refreshToken: ""
+        )
+        let reusedBlankSmartPlan = try AccountSmartPastePlanner.plan(
+            text: syntheticImportLine(10),
+            existingAccounts: [blankSmartPasteAccount],
+            preferredPlaceholderID: blankSmartPasteAccount.id
+        )
+        try expect(
+            reusedBlankSmartPlan.account.id == blankSmartPasteAccount.id
+                && reusedBlankSmartPlan.account.emailAddress == "user10@example.com",
+            "首次智能粘贴必须复用当前空白账号，不能留下多余的默认账号"
+        )
+
+        var staleSmartExistingAccount = existingImportAccount
+        staleSmartExistingAccount.name = "other-mailbox@example.com"
+        staleSmartExistingAccount.readMode = .imap
+        staleSmartExistingAccount.clientSecret = "stale-client-secret"
+        let smartExistingPlan = try AccountSmartPastePlanner.plan(
+            text: syntheticImportLine(8),
+            existingAccounts: [staleSmartExistingAccount]
+        )
+        try expect(smartExistingPlan.replacesExisting, "智能粘贴必须按邮箱识别已有账号")
+        try expect(
+            smartExistingPlan.account.id == existingImportAccount.id
+                && smartExistingPlan.account.name == staleSmartExistingAccount.name
+                && smartExistingPlan.account.refreshToken == syntheticToken(8)
+                && smartExistingPlan.account.readMode == .graph
+                && smartExistingPlan.account.clientSecret.isEmpty
+                && smartExistingPlan.validationAccount.name == existingImportAccount.emailAddress
+                && existingImportAccount.refreshToken == syntheticToken(80),
+            "已有账号必须保留显示名称，并以粘贴邮箱和无陈旧 Client Secret 的 Graph 优先候选凭据验证"
+        )
+
+        let smartCommit = AccountSmartPasteCommitter.apply(
+            plan: smartNewPlan,
+            outcome: AccountFetchOutcome(
+                messages: [],
+                readMode: .graph,
+                refreshToken: syntheticToken(91),
+                timingDetail: "Graph"
+            ),
+            to: [existingImportAccount],
+            checkedAt: Date(timeIntervalSince1970: 1_234)
+        )
+        try expect(smartCommit.accounts.count == 2, "智能粘贴成功后必须新增候选账号")
+        try expect(
+            smartCommit.account.healthStatus == .healthy
+                && smartCommit.account.readMode == .graph
+                && smartCommit.account.refreshToken == syntheticToken(91)
+                && smartCommit.account.lastMessageCount == 0,
+            "智能粘贴只应提交已验证结果和轮换后的 Refresh Token"
+        )
+
+        var rejectedMultipleSmartPaste = false
+        do {
+            _ = try AccountSmartPastePlanner.plan(
+                text: [syntheticImportLine(1), syntheticImportLine(2)].joined(separator: "\n"),
+                existingAccounts: []
+            )
+        } catch {
+            rejectedMultipleSmartPaste = error.localizedDescription.contains("一次只读取一个账号")
+        }
+        try expect(rejectedMultipleSmartPaste, "主界面智能粘贴必须拒绝多账号输入并引导批量导入")
+
         let invalidPreview = AccountImportParser.preview(
             text: "卡密导出\nnot-an-account\nuser@example.com----pw----not-a-guid----short",
             existingAccounts: []

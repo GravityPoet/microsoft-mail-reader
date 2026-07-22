@@ -1893,6 +1893,121 @@ struct AccountImportPlanner {
     }
 }
 
+struct AccountSmartPastePlan: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let account: MailAccountProfile
+    let replacesExisting: Bool
+
+    var validationAccount: MailAccountProfile {
+        var validationAccount = account
+        validationAccount.name = account.emailAddress
+        return validationAccount
+    }
+
+    var description: String {
+        "AccountSmartPastePlan(accountID: \(account.id), emailAddress: \(account.emailAddress), replacesExisting: \(replacesExisting), credentials: <已隐藏>)"
+    }
+
+    var debugDescription: String { description }
+}
+
+struct AccountSmartPastePlanner {
+    static func plan(
+        text: String,
+        existingAccounts: [MailAccountProfile],
+        preferredPlaceholderID: String? = nil,
+        idFactory: () -> String = { UUID().uuidString }
+    ) throws -> AccountSmartPastePlan {
+        let preview = AccountImportParser.preview(text: text, existingAccounts: existingAccounts)
+        guard preview.recordCount > 0 else {
+            throw MailReaderError.config("剪贴板中没有识别到四段账号凭据")
+        }
+        guard preview.recordCount == 1 else {
+            throw MailReaderError.config(
+                "检测到 \(preview.recordCount) 条记录；这里一次只读取一个账号，请使用“管理 → 导入 TXT”批量导入"
+            )
+        }
+        guard let row = preview.rows.first,
+              let credential = row.credential,
+              row.disposition == .new || row.disposition == .existing else {
+            let reason = preview.rows.first?.reason ?? "格式无法识别"
+            throw MailReaderError.config("无法识别四段账号凭据：\(reason)")
+        }
+        guard let normalizedEmail = AccountImportParser.normalizedEmail(credential.emailAddress) else {
+            throw MailReaderError.config("无法识别四段账号凭据：邮箱地址格式不正确")
+        }
+
+        let existingAccount = existingAccounts.first {
+            AccountImportParser.normalizedEmail($0.emailAddress) == normalizedEmail
+        }
+        let preferredPlaceholder = preferredPlaceholderID.flatMap { accountID in
+            existingAccounts.first { account in
+                account.id == accountID
+                    && account.emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && account.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && account.imapPassword.isEmpty
+                    && account.clientSecret.isEmpty
+            }
+        }
+        let merged = AccountImportPlanner.merge(
+            preview: preview,
+            into: existingAccounts,
+            updateExisting: true,
+            idFactory: idFactory
+        )
+        guard var account = merged.accounts.first(where: {
+            AccountImportParser.normalizedEmail($0.emailAddress) == normalizedEmail
+        }) else {
+            throw MailReaderError.config("账号凭据已识别，但无法生成待验证账号")
+        }
+        account.clientSecret = ""
+        if let existingAccount,
+           existingAccount.clientID.caseInsensitiveCompare(credential.clientID) != .orderedSame {
+            account.tenant = "common"
+            account.scope = defaultScope
+        }
+        if account.readPreference == .automatic {
+            account.readMode = .graph
+        }
+        if existingAccount == nil, let preferredPlaceholder {
+            account.id = preferredPlaceholder.id
+        }
+        return AccountSmartPastePlan(
+            account: account,
+            replacesExisting: existingAccount != nil
+        )
+    }
+}
+
+struct AccountSmartPasteCommitResult: Sendable {
+    let accounts: [MailAccountProfile]
+    let account: MailAccountProfile
+}
+
+struct AccountSmartPasteCommitter {
+    static func apply(
+        plan: AccountSmartPastePlan,
+        outcome: AccountFetchOutcome,
+        to inputAccounts: [MailAccountProfile],
+        checkedAt: Date
+    ) -> AccountSmartPasteCommitResult {
+        var accounts = inputAccounts
+        var account = plan.account
+        account.readMode = outcome.readMode
+        account.refreshToken = outcome.refreshToken
+        account.healthStatus = .healthy
+        account.lastCheckedAt = checkedAt
+        account.lastErrorSummary = ""
+        account.lastMessageCount = outcome.messages.count
+
+        if let index = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[index] = account
+        } else {
+            accounts.append(account)
+        }
+        return AccountSmartPasteCommitResult(accounts: accounts, account: account)
+    }
+}
+
 struct AccountCredentialExporter {
     static func exportableAccounts(from accounts: [MailAccountProfile]) -> [MailAccountProfile] {
         accounts.filter { credentialLine(account: $0) != nil }
@@ -4122,6 +4237,7 @@ final class MailViewModel: ObservableObject {
     @Published var selectedMessageID: MailMessage.ID?
     @Published private var locallyViewedMessageIDs: Set<MailMessage.ID> = []
     @Published var isBusy = false
+    @Published private(set) var isSmartCredentialPasteActive = false
     @Published var statusText = ""
     @Published var errorMessage: String?
     @Published var microsoftSignInPrompt: MicrosoftSignInPrompt?
@@ -4474,6 +4590,155 @@ final class MailViewModel: ObservableObject {
 
     func importPreview(text: String) -> AccountImportPreview {
         AccountImportParser.preview(text: text, existingAccounts: accounts)
+    }
+
+    func smartPasteCredentialAndLoadFromClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            errorMessage = "剪贴板中没有文本"
+            return
+        }
+        smartPasteCredentialAndLoad(text: text)
+    }
+
+    func smartPasteCredentialAndLoad(text: String) {
+        guard !isBusy, !isAccountBatchRunning, !isMicrosoftSignInActive else {
+            errorMessage = "请等待当前读取、批量任务或 Microsoft 授权完成"
+            return
+        }
+
+        let plan: AccountSmartPastePlan
+        do {
+            plan = try AccountSmartPastePlanner.plan(
+                text: text,
+                existingAccounts: accounts,
+                preferredPlaceholderID: selectedAccountID
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+            statusText = "智能粘贴尚未开始"
+            return
+        }
+
+        let options = AccountFetchOptions(
+            folder: folder,
+            top: top,
+            pages: pages,
+            unreadOnly: unreadOnly,
+            includeBody: includeBody,
+            allowRemoteImages: allowRemoteImages
+        )
+        let binding = AccountOperationBinding(accountID: selectedAccountID)
+        let operationID = UUID()
+        let startedAt = Date()
+        accountOperationBinding = binding
+        accountOperationID = operationID
+        isBusy = true
+        isSmartCredentialPasteActive = true
+        errorMessage = nil
+        statusText = "已识别 \(plan.account.emailAddress)，正在验证账号身份并读取邮件..."
+
+        accountOperationTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.accountOperationID == operationID {
+                    self.accountOperationTask = nil
+                    self.accountOperationBinding = nil
+                    self.accountOperationID = nil
+                    self.isBusy = false
+                    self.isSmartCredentialPasteActive = false
+                }
+            }
+            do {
+                let outcome = try await AccountMailService.fetch(
+                    account: plan.validationAccount,
+                    options: options,
+                    cacheFile: self.store.cacheFile
+                )
+                try Task.checkCancellation()
+                guard AccountOperationMutationPolicy.canApply(
+                    binding: binding,
+                    selectedAccountID: self.selectedAccountID,
+                    operationID: operationID,
+                    currentOperationID: self.accountOperationID
+                ) else {
+                    throw CancellationError()
+                }
+                try self.commitSmartCredentialPaste(
+                    plan: plan,
+                    outcome: outcome,
+                    startedAt: startedAt
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard AccountOperationMutationPolicy.canApply(
+                    binding: binding,
+                    selectedAccountID: self.selectedAccountID,
+                    operationID: operationID,
+                    currentOperationID: self.accountOperationID
+                ) else {
+                    return
+                }
+                let summary = AccountErrorSanitizer.summary(error: error, account: plan.account)
+                self.errorMessage = "智能粘贴失败：\(summary)"
+                self.statusText = "粘贴的凭据未保存；原账号配置保持不变"
+            }
+        }
+    }
+
+    private func commitSmartCredentialPaste(
+        plan: AccountSmartPastePlan,
+        outcome: AccountFetchOutcome,
+        startedAt: Date
+    ) throws {
+        let previousAccounts = accounts
+        let previousSelectedAccountID = selectedAccountID
+        let previousManagedSelection = managedAccountSelection
+        let previousMessagesByAccountID = messagesByAccountID
+        let previousMessages = messages
+        let previousSelectedMessageID = selectedMessageID
+        let previousLocallyViewedMessageIDs = locallyViewedMessageIDs
+        let committed = AccountSmartPasteCommitter.apply(
+            plan: plan,
+            outcome: outcome,
+            to: accounts,
+            checkedAt: Date()
+        )
+
+        accounts = committed.accounts
+        selectedAccountID = committed.account.id
+        managedAccountSelection = [committed.account.id]
+        applyAccount(committed.account)
+        selectedMessageID = nil
+        locallyViewedMessageIDs = []
+        replaceMessages(with: outcome.messages, for: committed.account.id)
+
+        do {
+            try persistAccountState()
+        } catch {
+            accounts = previousAccounts
+            selectedAccountID = previousSelectedAccountID
+            managedAccountSelection = previousManagedSelection
+            messagesByAccountID = previousMessagesByAccountID
+            messages = previousMessages
+            selectedMessageID = previousSelectedMessageID
+            locallyViewedMessageIDs = previousLocallyViewedMessageIDs
+            if let previousAccount = accounts.first(where: { $0.id == previousSelectedAccountID }) {
+                applyAccount(previousAccount)
+            }
+            throw error
+        }
+
+        graphAccessTokenCache = nil
+        graphIdentityVerificationCacheKey = nil
+        imapAccessTokenCache = nil
+        isAutomaticRefreshBlocked = false
+        errorMessage = nil
+        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+        let result = outcome.messages.isEmpty
+            ? "没有读取到邮件"
+            : "已读取 \(outcome.messages.count) 封邮件"
+        statusText = "智能粘贴成功：\(committed.account.emailAddress)；\(result)（\(outcome.timingDetail)，\(elapsed) 秒）"
     }
 
     @discardableResult
@@ -5542,6 +5807,7 @@ final class MailViewModel: ObservableObject {
         accountOperationBinding = nil
         accountOperationID = nil
         isBusy = false
+        isSmartCredentialPasteActive = false
     }
 
     private func recordAccountSuccess(messageCount: Int, accountID: String) throws {
@@ -6084,6 +6350,10 @@ struct SidebarView: View {
 
                 SidebarSection(title: "账号与连接", systemImage: "person.crop.circle") {
                     VStack(alignment: .leading, spacing: 12) {
+                        SmartCredentialPasteAction()
+
+                        Divider()
+
                         Picker("当前账号", selection: $model.selectedAccountID) {
                             ForEach(model.accounts) { account in
                                 Text(account.displayName).tag(account.id)
@@ -6207,7 +6477,7 @@ struct SidebarView: View {
                             )
                                 .frame(maxWidth: .infinity)
                         }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .keyboardShortcut("s", modifiers: [.command])
                             .disabled(model.isBusy)
                             .acceptsFirstMouse()
@@ -7181,6 +7451,39 @@ struct SidebarSection<Content: View>: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 1)
         )
+    }
+}
+
+struct SmartCredentialPasteAction: View {
+    @EnvironmentObject private var model: MailViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                model.smartPasteCredentialAndLoadFromClipboard()
+            } label: {
+                HStack(spacing: 8) {
+                    if model.isSmartCredentialPasteActive {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "doc.on.clipboard.fill")
+                    }
+                    Text(model.isSmartCredentialPasteActive ? "正在验证并读取..." : "粘贴整串并读取")
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut("v", modifiers: [.command, .shift])
+            .disabled(model.isBusy || model.isAccountBatchRunning || model.isMicrosoftSignInActive)
+            .help("从剪贴板识别一个四段格式账号，验证成功后保存并读取邮件（⌘⇧V）")
+
+            Text("自动识别“邮箱----密码----Client ID----Refresh Token”；先核对账号身份，成功后才保存，密码和 Token 不会显示。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 

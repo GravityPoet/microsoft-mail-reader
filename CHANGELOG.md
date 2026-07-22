@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a main-sidebar **Paste full credential and read** action with `⌘⇧V`: it recognizes one four-part clipboard record, validates the Microsoft identity and mailbox read in memory, then atomically creates or updates the local account only after success.
 - Accepted the common eight-hyphen separator after the email field during four-part credential import, and changed stale authorization health so a newly entered or replaced Refresh Token is validated before interactive sign-in is requested.
 - Routed first-time and missing-token Microsoft authorization through the same Cloak Picker account selector as reauthorization, and explicitly launched the selected isolated Cloak profile instead of falling back to the last-used browser.
 - Made missing Refresh Tokens an explicit “needs authorization” state, kept Graph authentication visibly fixed to OAuth2, showed the mailbox identity and authorization status consistently, and changed the primary action to “Authorize Microsoft” when interaction is required.
