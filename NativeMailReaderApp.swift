@@ -17,8 +17,6 @@ private let defaultIMAPPort = 993
 private let defaultClientID = "9e5f94bc-e8a4-4e73-b8be-63364c29d753"
 private let placeholderClientID = "00000000-0000-0000-0000-000000000000"
 private let placeholderRefreshToken = "PASTE_REFRESH_TOKEN_HERE"
-private let automaticRefreshInterval: TimeInterval = 60
-private let automaticRefreshTimer = Timer.publish(every: automaticRefreshInterval, on: .main, in: .common).autoconnect()
 
 private func runtimeCredential(_ value: String) -> String {
     value
@@ -625,15 +623,6 @@ enum MailReaderError: LocalizedError {
             return true
         }
         return false
-    }
-
-    var pausesAutomaticRefresh: Bool {
-        switch self {
-        case .config, .authentication, .authorizationRequired, .modeUnavailable:
-            return true
-        case .api:
-            return false
-        }
     }
 }
 
@@ -4332,8 +4321,6 @@ final class MailViewModel: ObservableObject {
     private var microsoftSignInID: UUID?
     private var accountOperationID: UUID?
     private var accountOperationBinding: AccountOperationBinding?
-    private var isAutomaticRefreshActive = false
-    private var isAutomaticRefreshBlocked = false
 
     convenience init() {
         do {
@@ -4511,10 +4498,6 @@ final class MailViewModel: ObservableObject {
     }
 
     func selectAccount(id: String) {
-        selectAccount(id: id, refreshIfActive: true)
-    }
-
-    private func selectAccount(id: String, refreshIfActive: Bool) {
         guard let account = accounts.first(where: { $0.id == id }) else {
             return
         }
@@ -4527,15 +4510,11 @@ final class MailViewModel: ObservableObject {
         locallyViewedMessageIDs = []
         graphAccessTokenCache = nil
         imapAccessTokenCache = nil
-        isAutomaticRefreshBlocked = false
         statusText = "已切换账号: \(account.displayName)"
         do {
             try persistAccountState()
         } catch {
             errorMessage = "账号已切换，但本机选择保存失败：\(error.localizedDescription)"
-        }
-        if refreshIfActive && isAutomaticRefreshActive {
-            refreshMessagesIfConfigured()
         }
     }
 
@@ -4565,7 +4544,7 @@ final class MailViewModel: ObservableObject {
         case .start:
             break
         }
-        selectAccount(id: id, refreshIfActive: false)
+        selectAccount(id: id)
         return startMicrosoftSignIn(browser: browser, cloakAccountName: cloakAccountName)
     }
 
@@ -4580,7 +4559,6 @@ final class MailViewModel: ObservableObject {
         )
         graphAccessTokenCache = nil
         imapAccessTokenCache = nil
-        isAutomaticRefreshBlocked = false
         errorMessage = nil
         statusText = readPreference == .automatic
             ? "读取方式：自动（优先复用上次成功方式）"
@@ -4608,7 +4586,6 @@ final class MailViewModel: ObservableObject {
         locallyViewedMessageIDs = []
         graphAccessTokenCache = nil
         imapAccessTokenCache = nil
-        isAutomaticRefreshBlocked = false
         do {
             try persistAccountState()
             statusText = "已新增账号，填写后点击“保存并验证”"
@@ -4801,7 +4778,6 @@ final class MailViewModel: ObservableObject {
         graphAccessTokenCache = nil
         graphIdentityVerificationCacheKey = nil
         imapAccessTokenCache = nil
-        isAutomaticRefreshBlocked = false
         errorMessage = nil
         let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
         let result = outcome.messages.isEmpty
@@ -4901,7 +4877,6 @@ final class MailViewModel: ObservableObject {
         locallyViewedMessageIDs = []
         graphAccessTokenCache = nil
         imapAccessTokenCache = nil
-        isAutomaticRefreshBlocked = false
 
         do {
             try persistAccountState()
@@ -5323,7 +5298,6 @@ final class MailViewModel: ObservableObject {
                 let outcome = (messages: loadedMessages, timingDetail: "")
                 self.replaceMessages(with: loadedMessages, for: signInBinding.accountID)
                 self.dismissMicrosoftSignInPrompt()
-                self.isAutomaticRefreshBlocked = false
                 self.errorMessage = nil
                 self.statusText = self.messageLoadStatus(
                     outcome,
@@ -5339,7 +5313,6 @@ final class MailViewModel: ObservableObject {
                 if self.microsoftSignInID == signInID {
                     self.dismissMicrosoftSignInPrompt()
                     self.errorMessage = error.localizedDescription
-                    self.isAutomaticRefreshBlocked = true
                     self.statusText = "Microsoft 登录未完成；本次授权未保存"
                 }
             }
@@ -5730,30 +5703,6 @@ final class MailViewModel: ObservableObject {
         )
     }
 
-    func setAutomaticRefreshActive(_ isActive: Bool) {
-        let shouldRefreshNow = isActive && !isAutomaticRefreshActive
-        isAutomaticRefreshActive = isActive
-        if shouldRefreshNow && !isAutomaticRefreshBlocked {
-            refreshMessagesIfConfigured()
-        }
-    }
-
-    func refreshAutomaticallyIfNeeded() {
-        guard isAutomaticRefreshActive else {
-            return
-        }
-        refreshMessagesIfConfigured()
-    }
-
-    private func refreshMessagesIfConfigured() {
-        guard !isAutomaticRefreshBlocked,
-              let account = selectedAccount,
-              accountLooksUsable(account) else {
-            return
-        }
-        loadMessages()
-    }
-
     private func replaceMessages(with loaded: [MailMessage], for accountID: String) {
         guard !accountID.isEmpty else { return }
         messagesByAccountID[accountID] = loaded
@@ -5835,7 +5784,6 @@ final class MailViewModel: ObservableObject {
                 ) else {
                     throw CancellationError()
                 }
-                self.isAutomaticRefreshBlocked = false
             } catch is CancellationError {
                 return
             } catch {
@@ -5849,11 +5797,7 @@ final class MailViewModel: ObservableObject {
                 }
                 self.recordAccountFailure(error, accountID: binding.accountID)
                 self.errorMessage = error.localizedDescription
-                if let mailError = error as? MailReaderError,
-                   mailError.pausesAutomaticRefresh {
-                    self.isAutomaticRefreshBlocked = true
-                    self.statusText = "自动更新已暂停：请检查账号配置或登录授权"
-                }
+                self.statusText = "操作失败；请检查上方错误提示"
             }
         }
     }
@@ -6376,7 +6320,6 @@ final class MailViewModel: ObservableObject {
 
 struct ContentView: View {
     @EnvironmentObject private var model: MailViewModel
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         HSplitView {
@@ -6418,18 +6361,6 @@ struct ContentView: View {
             }
         }
         .animation(.easeOut(duration: 0.18), value: model.isMicrosoftSignInActive)
-        .onAppear {
-            model.setAutomaticRefreshActive(scenePhase == .active)
-        }
-        .onReceive(automaticRefreshTimer) { _ in
-            model.refreshAutomaticallyIfNeeded()
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            model.setAutomaticRefreshActive(newPhase == .active)
-        }
-        .onDisappear {
-            model.setAutomaticRefreshActive(false)
-        }
     }
 }
 

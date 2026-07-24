@@ -306,9 +306,6 @@ struct NativeMailReaderLogicTests {
             AccountBatchRecoveryPolicy.errorMessage(failureCount: 0, failureStatuses: []) == nil,
             "批量任务全部成功时不得显示错误"
         )
-        try expect(MailReaderError.config("missing").pausesAutomaticRefresh, "配置错误应暂停自动更新")
-        try expect(!MailReaderError.api("temporary").pausesAutomaticRefresh, "临时 API 错误应允许下次重试")
-
         try expect(
             !MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: "outlook.office365.com"),
             "Outlook IMAP 必须禁止账号密码认证"
@@ -1260,6 +1257,31 @@ struct NativeMailReaderLogicTests {
         try expect(
             MessageSelectionPolicy.selectionAfterReload(previousID: "missing", loadedIDs: loadedMessageIDs) == nil,
             "已消失的邮件不能继续保持选中"
+        )
+
+        let appSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("NativeMailReaderApp.swift")
+        let appSource = try String(contentsOf: appSourceURL, encoding: .utf8)
+        try expect(
+            !appSource.contains("Timer.publish(every:"),
+            "应用不得通过定时器自动读取邮件"
+        )
+        try expect(
+            !appSource.contains("@Environment(\\.scenePhase) private var scenePhase"),
+            "应用不得在启动或回到前台时自动读取邮件"
+        )
+        try expect(
+            !appSource.contains("refreshAutomaticallyIfNeeded"),
+            "应用只能由用户主动操作触发读取"
+        )
+        try expect(
+            appSource.contains("Button(\"刷新邮件\") { model.loadMessages() }"),
+            "菜单栏必须保留用户主动刷新入口"
+        )
+        try expect(
+            appSource.contains("model.smartPasteCredentialAndLoadFromClipboard()"),
+            "主界面必须保留用户主动粘贴整串并读取入口"
         )
 
         print("NativeMailReaderLogicTests: \(passed) passed")

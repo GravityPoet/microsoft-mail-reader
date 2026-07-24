@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Made mailbox loading fully user-initiated: launch, foreground activation, the former 60-second timer, and account switching no longer start a read; explicit read, refresh, validation, batch-read, and smart-paste actions remain available.
 - Allowed pasted `Mail.Read`-only refresh tokens to stay on Graph without weakening account binding: message requests now target the normalized `/users/{userPrincipalName}/mailFolders/...` path, so Microsoft authorizes the exact pasted mailbox and no separate `User.Read` profile call is required.
 - Fixed one-click credential paste for IMAP-scoped Microsoft refresh tokens by treating Graph HTTP 403 responses as a protocol permission mismatch and automatically retrying through IMAP; Graph refreshes without an email target still request the `User.Read` scope required by the `/me` identity check.
 - Added a main-sidebar **Paste full credential and read** action with `⌘⇧V`: it recognizes one four-part clipboard record, validates the Microsoft identity and mailbox read in memory, then atomically creates or updates the local account only after success.
@@ -26,7 +27,6 @@
 - Added an explicit local account rename action with a native text-entry dialog.
 - Added safe automatic Graph/IMAP selection, last-success reuse, permission-only fallback, and Advanced Settings overrides.
 - Fixed first-load IMAP failures by retrying one transient cold-connection error without retrying rejected credentials.
-- Added native inbox refresh on launch, foreground activation, and every 60 seconds while active.
 - Fixed the native dashboard layout so empty and loading states fill expanded windows.
 - Differentiated the sidebar's initial read action from the dashboard's lightweight refresh action.
 - Refined the native interface with compact materials, clearer hierarchy, flatter message rows, polished empty states, and adaptive email reading colors.

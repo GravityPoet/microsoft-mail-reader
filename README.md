@@ -25,7 +25,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 - Reads inbox or another Graph mail folder.
 - Reads inbox or another IMAP mail folder.
 - Supports unread-only reads, body previews, full text body reads, pagination, and JSON output.
-- Automatically refreshes the native inbox on launch, when the app returns to the foreground, and every 60 seconds while active.
+- Keeps mailbox reads fully manual: launching the app, returning to the foreground, waiting in the app, and switching accounts never start a network read. Mail is loaded only after an explicit read, refresh, validation, batch-read, or smart-paste action.
 - Stores native-app passwords and tokens in a `0600` local file by default; macOS Keychain is an optional global choice. The JSON account file contains metadata only.
 
 ## Requirements
