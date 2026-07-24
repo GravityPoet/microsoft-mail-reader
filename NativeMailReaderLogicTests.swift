@@ -325,13 +325,68 @@ struct NativeMailReaderLogicTests {
             MicrosoftAuthenticationPolicy.graphAccessScope(
                 graphScope: "https://graph.microsoft.com/Mail.Read"
             ) == "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read",
-            "Graph Refresh Token 交换必须保留 /me 身份核对所需的 User.Read"
+            "没有目标邮箱可绑定时，Graph Refresh Token 交换必须保留 /me 所需的 User.Read"
         )
         try expect(
             MicrosoftAuthenticationPolicy.graphAccessScope(
                 graphScope: "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/user.read"
             ) == "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/user.read",
             "Graph access scope 不能重复追加大小写不同的 User.Read"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.graphRefreshScope(
+                graphScope: "https://graph.microsoft.com/Mail.Read",
+                mailboxUserPrincipalName: "target-account@example.com"
+            ) == "https://graph.microsoft.com/Mail.Read",
+            "有目标邮箱时必须直接使用 Mail.Read，不能强迫已有 Token 补授 User.Read"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.graphRefreshScope(
+                graphScope: "https://graph.microsoft.com/Mail.Read",
+                mailboxUserPrincipalName: nil
+            ) == "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read",
+            "没有目标邮箱时仍须通过 User.Read 核对 /me 身份"
+        )
+        let boundMailboxMessagesURL = try GraphClient.buildMessagesURL(
+            folder: "inbox",
+            top: 10,
+            includeBody: false,
+            unreadOnly: false,
+            mailboxUserPrincipalName: " Target.Account+tag@Example.com "
+        )
+        try expect(
+            URLComponents(
+                url: boundMailboxMessagesURL,
+                resolvingAgainstBaseURL: false
+            )?.percentEncodedPath
+                == "/v1.0/users/target.account%2Btag%40example.com/mailFolders/inbox/messages",
+            "Mail.Read 请求必须把规范化邮箱编码进 /users/{userPrincipalName} 路径"
+        )
+        let signedInUserMessagesURL = try GraphClient.buildMessagesURL(
+            folder: "inbox",
+            top: 10,
+            includeBody: false,
+            unreadOnly: false
+        )
+        try expect(
+            signedInUserMessagesURL.path == "/v1.0/me/mailFolders/inbox/messages",
+            "没有目标邮箱时必须保留 /me Graph 路径"
+        )
+        var invalidMailboxTargetWasRejected = false
+        do {
+            _ = try GraphClient.buildMessagesURL(
+                folder: "inbox",
+                top: 10,
+                includeBody: false,
+                unreadOnly: false,
+                mailboxUserPrincipalName: "invalid\nmailbox@example.com"
+            )
+        } catch {
+            invalidMailboxTargetWasRejected = true
+        }
+        try expect(
+            invalidMailboxTargetWasRejected,
+            "Graph 目标邮箱必须在 URL 构造边界拒绝换行和非法格式"
         )
         try expect(
             MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: "https://graph.microsoft.com/Mail.Read")

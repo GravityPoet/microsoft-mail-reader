@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Fixed one-click credential paste for IMAP-scoped Microsoft refresh tokens by treating Graph HTTP 403 responses as a protocol permission mismatch and automatically retrying through IMAP; Graph refresh exchanges now also request the `User.Read` scope required by the `/me` identity check.
+- Allowed pasted `Mail.Read`-only refresh tokens to stay on Graph without weakening account binding: message requests now target the normalized `/users/{userPrincipalName}/mailFolders/...` path, so Microsoft authorizes the exact pasted mailbox and no separate `User.Read` profile call is required.
+- Fixed one-click credential paste for IMAP-scoped Microsoft refresh tokens by treating Graph HTTP 403 responses as a protocol permission mismatch and automatically retrying through IMAP; Graph refreshes without an email target still request the `User.Read` scope required by the `/me` identity check.
 - Added a main-sidebar **Paste full credential and read** action with `⌘⇧V`: it recognizes one four-part clipboard record, validates the Microsoft identity and mailbox read in memory, then atomically creates or updates the local account only after success.
 - Accepted the common eight-hyphen separator after the email field during four-part credential import, and changed stale authorization health so a newly entered or replaced Refresh Token is validated before interactive sign-in is requested.
 - Routed first-time and missing-token Microsoft authorization through the same Cloak Picker account selector as reauthorization, and explicitly launched the selected isolated Cloak profile instead of falling back to the last-used browser.

@@ -836,6 +836,19 @@ struct MicrosoftAuthenticationPolicy {
         return scopes.joined(separator: " ")
     }
 
+    static func graphRefreshScope(
+        graphScope: String,
+        mailboxUserPrincipalName: String?
+    ) -> String {
+        guard mailboxUserPrincipalName == nil else {
+            return graphScope
+                .split(whereSeparator: \.isWhitespace)
+                .map(String.init)
+                .joined(separator: " ")
+        }
+        return graphAccessScope(graphScope: graphScope)
+    }
+
     static func deviceAuthorizationScope(graphScope: String) -> String {
         var scopes = graphAccessScope(graphScope: graphScope)
             .split(whereSeparator: \.isWhitespace)
@@ -2430,18 +2443,25 @@ struct AccountMailService {
         options: AccountFetchOptions,
         cacheFile: URL
     ) async throws -> AccountFetchOutcome {
-        let graphScope = MicrosoftAuthenticationPolicy.graphAccessScope(
-            graphScope: normalizedGraphScope(account.scope)
+        let mailboxUserPrincipalName = MicrosoftAccountIdentityPolicy.expectedEmail(
+            accountName: account.name,
+            emailAddress: account.emailAddress
+        )
+        let graphScope = MicrosoftAuthenticationPolicy.graphRefreshScope(
+            graphScope: normalizedGraphScope(account.scope),
+            mailboxUserPrincipalName: mailboxUserPrincipalName
         )
         let config = try graphConfig(account: account, cacheFile: cacheFile, scope: graphScope)
         let token = try await GraphClient.exchangeRefreshToken(config)
         let rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? config.refreshToken
-        let profile = try await GraphClient.signedInUserProfile(accessToken: token.accessToken)
-        _ = try MicrosoftAccountIdentityPolicy.verifiedEmail(
-            accountName: account.name,
-            emailAddress: account.emailAddress,
-            authenticatedEmails: profile.authenticatedEmails
-        )
+        if mailboxUserPrincipalName == nil {
+            let profile = try await GraphClient.signedInUserProfile(accessToken: token.accessToken)
+            _ = try MicrosoftAccountIdentityPolicy.verifiedEmail(
+                accountName: account.name,
+                emailAddress: account.emailAddress,
+                authenticatedEmails: profile.authenticatedEmails
+            )
+        }
         let messages = try await GraphClient.listMessages(
             accessToken: token.accessToken,
             folder: try normalizedGraphFolder(options.folder),
@@ -2449,7 +2469,8 @@ struct AccountMailService {
             pages: options.pages,
             includeBody: options.includeBody,
             unreadOnly: options.unreadOnly,
-            allowRemoteImages: options.allowRemoteImages
+            allowRemoteImages: options.allowRemoteImages,
+            mailboxUserPrincipalName: mailboxUserPrincipalName
         )
         return AccountFetchOutcome(
             messages: messages,
@@ -3187,10 +3208,17 @@ struct GraphClient {
         pages: Int,
         includeBody: Bool,
         unreadOnly: Bool,
-        allowRemoteImages: Bool
+        allowRemoteImages: Bool,
+        mailboxUserPrincipalName: String? = nil
     ) async throws -> [MailMessage] {
         var messages: [MailMessage] = []
-        var nextURL: URL? = buildMessagesURL(folder: folder, top: top, includeBody: includeBody, unreadOnly: unreadOnly)
+        var nextURL: URL? = try buildMessagesURL(
+            folder: folder,
+            top: top,
+            includeBody: includeBody,
+            unreadOnly: unreadOnly,
+            mailboxUserPrincipalName: mailboxUserPrincipalName
+        )
 
         for _ in 0..<max(1, min(pages, 5)) {
             guard let url = nextURL else {
@@ -3222,12 +3250,36 @@ struct GraphClient {
         return messages
     }
 
-    private static func buildMessagesURL(folder: String, top: Int, includeBody: Bool, unreadOnly: Bool) -> URL {
-        var pathAllowed = CharacterSet.urlPathAllowed
-        pathAllowed.remove(charactersIn: "/")
-        let safeFolder = folder.addingPercentEncoding(withAllowedCharacters: pathAllowed) ?? "inbox"
+    static func buildMessagesURL(
+        folder: String,
+        top: Int,
+        includeBody: Bool,
+        unreadOnly: Bool,
+        mailboxUserPrincipalName: String? = nil
+    ) throws -> URL {
+        let pathSegmentAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard let safeFolder = folder.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
+            throw MailReaderError.config("Graph 邮件文件夹名称无法编码")
+        }
 
-        var components = URLComponents(string: "\(graphBaseURL)/me/mailFolders/\(safeFolder)/messages")!
+        let mailboxPath: String
+        if let mailboxUserPrincipalName {
+            guard let normalizedEmail = AccountImportParser.normalizedEmail(mailboxUserPrincipalName),
+                  let safeMailbox = normalizedEmail.addingPercentEncoding(
+                      withAllowedCharacters: pathSegmentAllowed
+                  ) else {
+                throw MailReaderError.config("Graph 目标邮箱地址不合法")
+            }
+            mailboxPath = "users/\(safeMailbox)"
+        } else {
+            mailboxPath = "me"
+        }
+
+        guard var components = URLComponents(
+            string: "\(graphBaseURL)/\(mailboxPath)/mailFolders/\(safeFolder)/messages"
+        ) else {
+            throw MailReaderError.api("无法生成 Graph messages URL")
+        }
         var fields = ["id", "receivedDateTime", "subject", "from", "isRead", "webLink", "bodyPreview"]
         if includeBody {
             fields.append("body")
@@ -3242,7 +3294,10 @@ struct GraphClient {
             queryItems.append(URLQueryItem(name: "$orderby", value: "receivedDateTime desc"))
         }
         components.queryItems = queryItems
-        return components.url!
+        guard let url = components.url else {
+            throw MailReaderError.api("无法生成 Graph messages URL")
+        }
+        return url
     }
 
     private static func normalize(_ item: GraphMessage, allowRemoteImages: Bool) -> MailMessage {
@@ -5212,7 +5267,8 @@ final class MailViewModel: ObservableObject {
                     pages: self.pages,
                     includeBody: self.includeBody,
                     unreadOnly: self.unreadOnly,
-                    allowRemoteImages: self.allowRemoteImages
+                    allowRemoteImages: self.allowRemoteImages,
+                    mailboxUserPrincipalName: verifiedEmail
                 )
                 guard self.microsoftSignInID == signInID else {
                     return
@@ -5240,7 +5296,8 @@ final class MailViewModel: ObservableObject {
                 self.graphAccessTokenCache = (
                     key: self.graphTokenCacheKey(
                         config: graphConfig,
-                        accountID: signInBinding.accountID
+                        accountID: signInBinding.accountID,
+                        mailboxUserPrincipalName: verifiedEmail
                     ),
                     token: token.accessToken,
                     expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
@@ -5515,7 +5572,8 @@ final class MailViewModel: ObservableObject {
             pages: 1,
             includeBody: false,
             unreadOnly: false,
-            allowRemoteImages: false
+            allowRemoteImages: false,
+            mailboxUserPrincipalName: prepared.mailboxUserPrincipalName
         )
         try ensureAccountOperationIsCurrent(binding)
         try persistCurrentAccount(
@@ -5608,7 +5666,8 @@ final class MailViewModel: ObservableObject {
             pages: pages,
             includeBody: includeBody,
             unreadOnly: unreadOnly,
-            allowRemoteImages: allowRemoteImages
+            allowRemoteImages: allowRemoteImages,
+            mailboxUserPrincipalName: prepared.mailboxUserPrincipalName
         )
         try ensureAccountOperationIsCurrent(binding)
         let boundAccount = accounts.first(where: { $0.id == binding.accountID })
@@ -5879,7 +5938,7 @@ final class MailViewModel: ObservableObject {
             clientID: cleanClientID,
             refreshToken: refreshToken,
             tenant: cleanTenant,
-            scope: MicrosoftAuthenticationPolicy.graphAccessScope(graphScope: cleanScope),
+            scope: cleanScope,
             clientSecret: cleanSecret.isEmpty ? nil : cleanSecret,
             cacheFile: store.cacheFile
         )
@@ -5887,15 +5946,38 @@ final class MailViewModel: ObservableObject {
 
     private func prepareGraphAccess(
         binding: AccountOperationBinding
-    ) async throws -> (config: MailConfig, accessToken: String) {
+    ) async throws -> (config: MailConfig, accessToken: String, mailboxUserPrincipalName: String?) {
         try ensureAccountOperationIsCurrent(binding)
-        let config = try currentGraphConfig()
-        let cacheKey = graphTokenCacheKey(config: config, accountID: binding.accountID)
+        let baseConfig = try currentGraphConfig()
+        let mailboxUserPrincipalName = MicrosoftAccountIdentityPolicy.expectedEmail(
+            accountName: accountName,
+            emailAddress: emailAddress
+        )
+        let config = MailConfig(
+            clientID: baseConfig.clientID,
+            refreshToken: baseConfig.refreshToken,
+            tenant: baseConfig.tenant,
+            scope: MicrosoftAuthenticationPolicy.graphRefreshScope(
+                graphScope: baseConfig.scope,
+                mailboxUserPrincipalName: mailboxUserPrincipalName
+            ),
+            clientSecret: baseConfig.clientSecret,
+            cacheFile: baseConfig.cacheFile
+        )
+        let cacheKey = graphTokenCacheKey(
+            config: config,
+            accountID: binding.accountID,
+            mailboxUserPrincipalName: mailboxUserPrincipalName
+        )
         if let cached = graphAccessTokenCache,
            cached.key == cacheKey,
            cached.expiresAt > Date() {
-            try await verifyGraphIdentity(accessToken: cached.token, binding: binding)
-            return (config, cached.token)
+            try await verifyGraphIdentity(
+                accessToken: cached.token,
+                binding: binding,
+                mailboxUserPrincipalName: mailboxUserPrincipalName
+            )
+            return (config, cached.token, mailboxUserPrincipalName)
         }
 
         let token = try await GraphClient.exchangeRefreshToken(config)
@@ -5910,19 +5992,31 @@ final class MailViewModel: ObservableObject {
             cacheFile: config.cacheFile
         )
         let lifetime = max(300, min(token.expiresIn ?? 3_600, 3_600))
-        try await verifyGraphIdentity(accessToken: token.accessToken, binding: binding)
+        try await verifyGraphIdentity(
+            accessToken: token.accessToken,
+            binding: binding,
+            mailboxUserPrincipalName: mailboxUserPrincipalName
+        )
         graphAccessTokenCache = (
-            key: graphTokenCacheKey(config: effectiveConfig, accountID: binding.accountID),
+            key: graphTokenCacheKey(
+                config: effectiveConfig,
+                accountID: binding.accountID,
+                mailboxUserPrincipalName: mailboxUserPrincipalName
+            ),
             token: token.accessToken,
             expiresAt: Date().addingTimeInterval(TimeInterval(lifetime - 60))
         )
-        return (effectiveConfig, token.accessToken)
+        return (effectiveConfig, token.accessToken, mailboxUserPrincipalName)
     }
 
     private func verifyGraphIdentity(
         accessToken: String,
-        binding: AccountOperationBinding
+        binding: AccountOperationBinding,
+        mailboxUserPrincipalName: String?
     ) async throws {
+        guard mailboxUserPrincipalName == nil else {
+            return
+        }
         try ensureAccountOperationIsCurrent(binding)
         guard let account = accounts.first(where: { $0.id == binding.accountID }) else {
             throw CancellationError()
@@ -5959,9 +6053,14 @@ final class MailViewModel: ObservableObject {
         return "\(accountID)|\(expectedEmail)|\(accessToken.hashValue)"
     }
 
-    private func graphTokenCacheKey(config: MailConfig, accountID: String) -> String {
+    private func graphTokenCacheKey(
+        config: MailConfig,
+        accountID: String,
+        mailboxUserPrincipalName: String?
+    ) -> String {
         [
             accountID,
+            mailboxUserPrincipalName ?? "",
             config.clientID,
             config.tenant,
             config.scope,
