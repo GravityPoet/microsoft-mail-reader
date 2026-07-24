@@ -70,6 +70,14 @@ struct NativeMailReaderLogicTests {
             ) == .api,
             "临时服务错误不能触发协议切换"
         )
+        try expect(
+            MicrosoftAPIErrorClassifier.disposition(
+                statusCode: 403,
+                code: "UnknownError",
+                message: ""
+            ) == .modeUnavailable,
+            "Graph 403 即使没有可识别错误码，也必须允许自动尝试 IMAP"
+        )
 
         try expect(
             AutomaticReadPolicy.shouldFallback(after: .modeUnavailable("missing permission")),
@@ -312,6 +320,18 @@ struct NativeMailReaderLogicTests {
         try expect(
             MicrosoftAuthenticationPolicy.passwordAuthenticationIsSupported(server: "imap.example.com"),
             "非 Microsoft IMAP 服务器仍可使用密码认证"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.graphAccessScope(
+                graphScope: "https://graph.microsoft.com/Mail.Read"
+            ) == "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read",
+            "Graph Refresh Token 交换必须保留 /me 身份核对所需的 User.Read"
+        )
+        try expect(
+            MicrosoftAuthenticationPolicy.graphAccessScope(
+                graphScope: "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/user.read"
+            ) == "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/user.read",
+            "Graph access scope 不能重复追加大小写不同的 User.Read"
         )
         try expect(
             MicrosoftAuthenticationPolicy.deviceAuthorizationScope(graphScope: "https://graph.microsoft.com/Mail.Read")

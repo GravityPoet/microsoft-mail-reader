@@ -683,6 +683,10 @@ struct MicrosoftAPIErrorClassifier {
             return .authentication
         }
 
+        if statusCode == 403 {
+            return .modeUnavailable
+        }
+
         return .api
     }
 }
@@ -821,7 +825,7 @@ struct MicrosoftAuthenticationPolicy {
         return !passwordUnsupportedServers.contains(normalized)
     }
 
-    static func deviceAuthorizationScope(graphScope: String) -> String {
+    static func graphAccessScope(graphScope: String) -> String {
         var scopes = graphScope
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
@@ -829,6 +833,13 @@ struct MicrosoftAuthenticationPolicy {
         if !scopes.contains(where: { $0.caseInsensitiveCompare(userReadScope) == .orderedSame }) {
             scopes.append(userReadScope)
         }
+        return scopes.joined(separator: " ")
+    }
+
+    static func deviceAuthorizationScope(graphScope: String) -> String {
+        var scopes = graphAccessScope(graphScope: graphScope)
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
         if !scopes.contains(where: { $0.caseInsensitiveCompare("offline_access") == .orderedSame }) {
             scopes.append("offline_access")
         }
@@ -2419,7 +2430,10 @@ struct AccountMailService {
         options: AccountFetchOptions,
         cacheFile: URL
     ) async throws -> AccountFetchOutcome {
-        let config = try graphConfig(account: account, cacheFile: cacheFile, scope: normalizedGraphScope(account.scope))
+        let graphScope = MicrosoftAuthenticationPolicy.graphAccessScope(
+            graphScope: normalizedGraphScope(account.scope)
+        )
+        let config = try graphConfig(account: account, cacheFile: cacheFile, scope: graphScope)
         let token = try await GraphClient.exchangeRefreshToken(config)
         let rotatedRefreshToken = token.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? config.refreshToken
         let profile = try await GraphClient.signedInUserProfile(accessToken: token.accessToken)
@@ -5865,7 +5879,7 @@ final class MailViewModel: ObservableObject {
             clientID: cleanClientID,
             refreshToken: refreshToken,
             tenant: cleanTenant,
-            scope: cleanScope,
+            scope: MicrosoftAuthenticationPolicy.graphAccessScope(graphScope: cleanScope),
             clientSecret: cleanSecret.isEmpty ? nil : cleanSecret,
             cacheFile: store.cacheFile
         )

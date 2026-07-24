@@ -44,7 +44,7 @@ Python CLI / local web UI:
 Microsoft Graph setup:
 
 - The bundled Microsoft Entra / Azure public client id, or another compatible app client id entered in Advanced Settings.
-- The app registration must allow public client flows and delegated Microsoft Graph `Mail.Read` access.
+- The app registration must allow public client flows and delegated Microsoft Graph `Mail.Read` plus `User.Read` access. `User.Read` is required for the native app's `/me` mailbox identity check.
 - For personal Outlook.com accounts, the app registration must support personal Microsoft accounts.
 - The native app uses an entered refresh token directly. If it is left empty, **Authorize Microsoft** opens the official Microsoft sign-in page and obtains one automatically.
 
@@ -136,7 +136,7 @@ For a single account, copy the complete `邮箱----密码----client_id----refres
 To add a Microsoft account without manually creating a refresh token:
 
 1. Add a new account in the native app and leave authentication on `OAuth2`. The bundled public Client ID is filled automatically; a different compatible Client ID can be entered in **Advanced Settings**.
-2. If you use a different app registration, enable **Allow public client flows**, add delegated Microsoft Graph `Mail.Read` and `User.Read` permissions, and replace the Client ID in **Advanced Settings**. `User.Read` is used only during interactive sign-in to verify that the authenticated Microsoft identity matches the selected local account before any token is stored.
+2. If you use a different app registration, enable **Allow public client flows**, add delegated Microsoft Graph `Mail.Read` and `User.Read` permissions, and replace the Client ID in **Advanced Settings**. `User.Read` verifies that each refreshed Graph token still belongs to the selected local account before mail is read or a token is stored. Refresh tokens carrying only `IMAP.AccessAsUser.All` remain supported through automatic Graph-to-IMAP fallback.
 3. Click **Save and validate**. With no refresh token present, the app copies the short login code and opens Microsoft's official device-login page. **Advanced Settings → First authorization opening method** controls this first-login path. In Account Manager, the primary **重新授权** button always opens the searchable Cloak Picker account list first; its adjacent menu keeps the system default browser only as a fallback. If you need a fresh isolated account, click **Open Cloak Picker and create account**, return to Mail Reader, refresh, and select it. The authorization page then opens with that account's NoTrace profile, fingerprint, proxy, region, and privacy preflight rather than the ordinary Chromium `Default` profile. If a refresh token is already present, it validates it directly without showing the web sign-in flow. After validation succeeds, the mailbox is loaded and displayed immediately; a second refresh click is not required.
 4. Complete sign-in and consent in the browser. The app first verifies the signed-in Microsoft identity against the selected local account, then validates `Mail.Read`, stores the refresh token in the globally selected credential storage, switches the account to Graph, and removes any saved IMAP password for that account. A mismatched browser account is rejected without overwriting any saved token.
 
