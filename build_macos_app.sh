@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Microsoft Mail Reader"
-SRC_FILE="$ROOT_DIR/NativeMailReaderApp.swift"
+TEST_SRC_NAME="NativeMailReaderLogicTests.swift"
 BUILD_DIR="$ROOT_DIR/native-build"
 DIST_DIR="$ROOT_DIR/dist-native"
 APP_PATH="$DIST_DIR/$APP_NAME.app"
@@ -29,13 +29,25 @@ MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
 rm -rf "$BUILD_DIR" "$APP_PATH"
 mkdir -p "$BUILD_DIR" "$MACOS_DIR" "$RESOURCES_DIR"
 
+SRC_FILES=()
+while IFS= read -r swift_file; do
+  SRC_FILES+=("$swift_file")
+done < <(find "$ROOT_DIR" -maxdepth 1 -name '*.swift' ! -name "$TEST_SRC_NAME" | sort)
+
+if [ "${#SRC_FILES[@]}" -eq 0 ]; then
+  echo "未找到应用 Swift 源文件，构建中止。" >&2
+  exit 1
+fi
+
+echo "编译 ${#SRC_FILES[@]} 个 Swift 源文件。"
+
 "$SWIFTC" \
   -swift-version 5 \
   -O \
   -parse-as-library \
   -sdk "$MACOS_SDK" \
   -target arm64-apple-macosx15.0 \
-  "$SRC_FILE" \
+  "${SRC_FILES[@]}" \
   -o "$EXECUTABLE"
 
 cp "$ROOT_DIR/.env.example" "$RESOURCES_DIR/.env.example"

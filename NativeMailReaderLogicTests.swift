@@ -1311,10 +1311,18 @@ struct NativeMailReaderLogicTests {
             "已消失的邮件不能继续保持选中"
         )
 
-        let appSourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("NativeMailReaderApp.swift")
-        let appSource = try String(contentsOf: appSourceURL, encoding: .utf8)
+        let appSourceDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let appSourceURLs = try FileManager.default
+            .contentsOfDirectory(at: appSourceDirectory, includingPropertiesForKeys: nil)
+            .filter {
+                $0.pathExtension == "swift"
+                    && $0.lastPathComponent != URL(fileURLWithPath: #filePath).lastPathComponent
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        try expect(!appSourceURLs.isEmpty, "必须能找到应用源文件")
+        let appSource = try appSourceURLs
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
         try expect(
             !appSource.contains("Timer.publish(every:"),
             "应用不得通过定时器自动读取邮件"

@@ -14,7 +14,7 @@ jobs:
       - name: Swift logic tests
         run: |
           TEST_BIN="${RUNNER_TEMP:-/tmp}/microsoft-mail-reader-logic-tests"
-          xcrun swiftc -D MAIL_READER_LOGIC_TESTS -parse-as-library NativeMailReaderApp.swift NativeMailReaderLogicTests.swift -o "$TEST_BIN"
+          xcrun swiftc -D MAIL_READER_LOGIC_TESTS -parse-as-library ./*.swift -o "$TEST_BIN"
           "$TEST_BIN"
       - name: Build native app
         run: INSTALL_APP=0 ./build_macos_app.sh
