@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a **Copy Email** action beside **Copy Verification Code** in both Microsoft device-sign-in surfaces, with explicit clipboard feedback and guarded cleanup that never clears unrelated clipboard contents.
 - Made mailbox loading fully user-initiated: launch, foreground activation, the former 60-second timer, and account switching no longer start a read; explicit read, refresh, validation, batch-read, and smart-paste actions remain available.
 - Allowed pasted `Mail.Read`-only refresh tokens to stay on Graph without weakening account binding: message requests now target the normalized `/users/{userPrincipalName}/mailFolders/...` path, so Microsoft authorizes the exact pasted mailbox and no separate `User.Read` profile call is required.
 - Fixed one-click credential paste for IMAP-scoped Microsoft refresh tokens by treating Graph HTTP 403 responses as a protocol permission mismatch and automatically retrying through IMAP; Graph refreshes without an email target still request the `User.Read` scope required by the `/me` identity check.

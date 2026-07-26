@@ -396,6 +396,40 @@ struct NativeMailReaderLogicTests {
             ) == "https://graph.microsoft.com/Mail.Read offline_access https://graph.microsoft.com/User.Read",
             "设备授权不能重复追加 offline_access，并且必须补充 User.Read"
         )
+        let syntheticSignInPrompt = MicrosoftSignInPrompt(
+            userCode: "ABCD-EFGH",
+            verificationURL: URL(string: "https://microsoft.com/devicelogin")!,
+            emailAddress: "copy-target@example.com"
+        )
+        try expect(
+            syntheticSignInPrompt.emailAddress == "copy-target@example.com",
+            "Microsoft 登录提示必须携带当前授权账号邮箱"
+        )
+        try expect(
+            MicrosoftSignInClipboardItem.emailAddress.copiedStatusText == "邮箱已复制",
+            "复制邮箱后必须显示明确反馈"
+        )
+        try expect(
+            MicrosoftSignInClipboardPolicy.shouldClear(
+                contents: syntheticSignInPrompt.userCode,
+                prompt: syntheticSignInPrompt
+            ),
+            "授权结束时必须清理由登录浮窗写入的验证码"
+        )
+        try expect(
+            MicrosoftSignInClipboardPolicy.shouldClear(
+                contents: syntheticSignInPrompt.emailAddress,
+                prompt: syntheticSignInPrompt
+            ),
+            "授权结束时必须清理由登录浮窗写入的邮箱"
+        )
+        try expect(
+            !MicrosoftSignInClipboardPolicy.shouldClear(
+                contents: "unrelated clipboard contents",
+                prompt: syntheticSignInPrompt
+            ),
+            "授权结束时不能清除用户后来复制的其他内容"
+        )
         try expect(
             MicrosoftAccountIdentityPolicy.decision(
                 accountName: "target-account@example.com",
@@ -1282,6 +1316,14 @@ struct NativeMailReaderLogicTests {
         try expect(
             appSource.contains("model.smartPasteCredentialAndLoadFromClipboard()"),
             "主界面必须保留用户主动粘贴整串并读取入口"
+        )
+        try expect(
+            appSource.components(separatedBy: "Button(\"复制邮箱\")").count - 1 == 2,
+            "Microsoft 登录浮窗和主窗口授权提示都必须提供复制邮箱按钮"
+        )
+        try expect(
+            appSource.contains("copyEmail: { [weak self] in self?.copyMicrosoftSignInEmail() }"),
+            "复制邮箱按钮必须只调用当前授权提示的邮箱复制动作"
         )
 
         print("NativeMailReaderLogicTests: \(passed) passed")

@@ -457,23 +457,49 @@ struct DeviceAuthorizationResponse: Decodable, Sendable {
 struct MicrosoftSignInPrompt: Equatable, Sendable {
     let userCode: String
     let verificationURL: URL
+    let emailAddress: String?
+}
+
+enum MicrosoftSignInClipboardItem: Equatable, Sendable {
+    case verificationCode
+    case emailAddress
+
+    var copiedStatusText: String {
+        switch self {
+        case .verificationCode:
+            return "验证码已复制"
+        case .emailAddress:
+            return "邮箱已复制"
+        }
+    }
+}
+
+struct MicrosoftSignInClipboardPolicy {
+    static func shouldClear(contents: String?, prompt: MicrosoftSignInPrompt) -> Bool {
+        guard let contents else {
+            return false
+        }
+        return contents == prompt.userCode || prompt.emailAddress == contents
+    }
 }
 
 @MainActor
 final class MicrosoftSignInFloatingPanelController {
-    private let panelSize = NSSize(width: 420, height: 196)
+    private let panelSize = NSSize(width: 470, height: 196)
     private var panel: NSPanel?
     private var hostingView: NSHostingView<MicrosoftSignInFloatingPanelView>?
 
     func show(
         prompt: MicrosoftSignInPrompt,
         copyCode: @escaping () -> Void,
+        copyEmail: @escaping () -> Void,
         reopenPage: @escaping () -> Void,
         cancel: @escaping () -> Void
     ) {
         let rootView = MicrosoftSignInFloatingPanelView(
             prompt: prompt,
             copyCode: copyCode,
+            copyEmail: copyEmail,
             reopenPage: reopenPage,
             cancel: cancel
         )
@@ -5182,13 +5208,18 @@ final class MailViewModel: ObservableObject {
 
                 let prompt = MicrosoftSignInPrompt(
                     userCode: authorization.userCode,
-                    verificationURL: verificationURL
+                    verificationURL: verificationURL,
+                    emailAddress: MicrosoftAccountIdentityPolicy.expectedEmail(
+                        accountName: signInBinding.accountName,
+                        emailAddress: signInBinding.emailAddress
+                    )
                 )
                 self.microsoftSignInPrompt = prompt
                 self.copyMicrosoftSignInCode()
                 self.microsoftSignInPanelController.show(
                     prompt: prompt,
                     copyCode: { [weak self] in self?.copyMicrosoftSignInCode() },
+                    copyEmail: { [weak self] in self?.copyMicrosoftSignInEmail() },
                     reopenPage: { [weak self] in self?.reopenMicrosoftSignInPage() },
                     cancel: { [weak self] in self?.cancelMicrosoftSignIn() }
                 )
@@ -5345,20 +5376,34 @@ final class MailViewModel: ObservableObject {
         guard let code = microsoftSignInPrompt?.userCode else {
             return
         }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
+        copyMicrosoftSignInText(code)
     }
 
-    private func clearMicrosoftSignInCodeFromPasteboard() {
-        guard let code = microsoftSignInPrompt?.userCode,
-              NSPasteboard.general.string(forType: .string) == code else {
+    func copyMicrosoftSignInEmail() {
+        guard let emailAddress = microsoftSignInPrompt?.emailAddress else {
+            return
+        }
+        copyMicrosoftSignInText(emailAddress)
+    }
+
+    private func copyMicrosoftSignInText(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    private func clearMicrosoftSignInClipboard() {
+        guard let prompt = microsoftSignInPrompt,
+              MicrosoftSignInClipboardPolicy.shouldClear(
+                  contents: NSPasteboard.general.string(forType: .string),
+                  prompt: prompt
+              ) else {
             return
         }
         NSPasteboard.general.clearContents()
     }
 
     private func dismissMicrosoftSignInPrompt() {
-        clearMicrosoftSignInCodeFromPasteboard()
+        clearMicrosoftSignInClipboard()
         microsoftSignInPrompt = nil
         microsoftSignInPanelController.close()
     }
@@ -7646,8 +7691,10 @@ struct MicrosoftAuthorizationStatusView: View {
 struct MicrosoftSignInFloatingPanelView: View {
     let prompt: MicrosoftSignInPrompt
     let copyCode: () -> Void
+    let copyEmail: () -> Void
     let reopenPage: () -> Void
     let cancel: () -> Void
+    @State private var copiedItem = MicrosoftSignInClipboardItem.verificationCode
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -7656,7 +7703,7 @@ struct MicrosoftSignInFloatingPanelView: View {
                     .font(.headline)
                     .foregroundStyle(Color.accentColor)
                 Spacer(minLength: 0)
-                Text("已复制")
+                Text(copiedItem.copiedStatusText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
@@ -7671,10 +7718,21 @@ struct MicrosoftSignInFloatingPanelView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button("复制验证码", action: copyCode)
+                if prompt.emailAddress != nil {
+                    Button("复制邮箱") {
+                        copyEmail()
+                        copiedItem = .emailAddress
+                    }
                     .acceptsFirstMouse()
+                }
+                Button("复制验证码") {
+                    copyCode()
+                    copiedItem = .verificationCode
+                }
+                .acceptsFirstMouse()
                 Button(action: reopenPage) {
                     Label("重新打开网页", systemImage: "safari")
+                        .fixedSize()
                 }
                     .acceptsFirstMouse()
                 Spacer(minLength: 0)
@@ -7684,7 +7742,7 @@ struct MicrosoftSignInFloatingPanelView: View {
             .buttonStyle(.bordered)
         }
         .padding(16)
-        .frame(width: 420, height: 196, alignment: .topLeading)
+        .frame(width: 470, height: 196, alignment: .topLeading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -7695,11 +7753,12 @@ struct MicrosoftSignInFloatingPanelView: View {
 
 struct MicrosoftSignInProgressView: View {
     @EnvironmentObject private var model: MailViewModel
+    @State private var copiedItem = MicrosoftSignInClipboardItem.verificationCode
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let prompt = model.microsoftSignInPrompt {
-                Label("Microsoft 验证码已复制", systemImage: "checkmark.shield.fill")
+                Label("Microsoft \(copiedItem.copiedStatusText)", systemImage: "checkmark.shield.fill")
                     .font(.headline)
                     .foregroundStyle(Color.accentColor)
                 Text(prompt.userCode)
@@ -7713,12 +7772,23 @@ struct MicrosoftSignInProgressView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button("复制验证码") { model.copyMicrosoftSignInCode() }
+                    if prompt.emailAddress != nil {
+                        Button("复制邮箱") {
+                            model.copyMicrosoftSignInEmail()
+                            copiedItem = .emailAddress
+                        }
                         .acceptsFirstMouse()
+                    }
+                    Button("复制验证码") {
+                        model.copyMicrosoftSignInCode()
+                        copiedItem = .verificationCode
+                    }
+                    .acceptsFirstMouse()
                     Button {
                         model.reopenMicrosoftSignInPage()
                     } label: {
                         Label("重新打开网页", systemImage: "safari")
+                            .fixedSize()
                     }
                         .acceptsFirstMouse()
                     Spacer(minLength: 0)
@@ -7751,6 +7821,11 @@ struct MicrosoftSignInProgressView: View {
                 .stroke(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
+        .onChange(of: model.microsoftSignInPrompt?.userCode) { _, newCode in
+            if newCode != nil {
+                copiedItem = .verificationCode
+            }
+        }
     }
 }
 
