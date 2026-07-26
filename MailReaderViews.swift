@@ -296,16 +296,9 @@ struct SidebarView: View {
                 endPoint: .bottomTrailing
             )
         )
-        .alert("重命名账号", isPresented: $showRenameAccount) {
-            TextField("账号名称", text: $renameDraft)
-            Button("取消", role: .cancel) {}
-            Button("重命名") {
-                model.renameSelectedAccount(to: renameDraft)
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(AccountNamePolicy.normalized(renameDraft) == nil)
-        } message: {
-            Text("名称仅用于本机区分账号。")
+        .sheet(isPresented: $showRenameAccount) {
+            AccountRenameView(draft: $renameDraft)
+                .environmentObject(model)
         }
         .sheet(isPresented: $showAccountManager) {
             AccountManagerView()
@@ -333,6 +326,76 @@ struct SidebarView: View {
                 content(geometry.size.height)
             }
         }
+    }
+}
+
+struct AccountRenameView: View {
+    @EnvironmentObject private var model: MailViewModel
+    @Environment(\.dismiss) private var dismiss
+    @Binding var draft: String
+
+    private var normalizedDraft: String? {
+        AccountNamePolicy.normalized(draft)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("重命名账号", systemImage: "pencil")
+                    .font(.title2.weight(.semibold))
+                Text("名称只用于在本机区分账号，不会改动邮箱本身。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("账号名称", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commit)
+                if let autoName = model.selectedAccountAutoName {
+                    Button {
+                        model.resetSelectedAccountNameToAuto()
+                        dismiss()
+                    } label: {
+                        Label("改用邮箱名：\(autoName)", systemImage: "envelope")
+                    }
+                    .buttonStyle(.link)
+                    .help("清除自定义名称，账号列表直接显示邮箱地址")
+                }
+                Text("最多 \(AccountNamePolicy.maximumLength) 个字符，不能只有空白或换行。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(20)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Spacer(minLength: 0)
+                Button("取消", role: .cancel) {
+                    dismiss()
+                }
+                Button("重命名", action: commit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(normalizedDraft == nil)
+            }
+            .padding(16)
+        }
+        .frame(width: 440)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func commit() {
+        guard normalizedDraft != nil else {
+            return
+        }
+        model.renameSelectedAccount(to: draft)
+        dismiss()
     }
 }
 

@@ -14,7 +14,7 @@ The app only reads mail. It does not send mail, delete messages, or mark message
 - Searchable, filterable, multi-select account manager for batch validation, batch mail reads, local deletion, and credential export.
 - TXT paste/file import with preview for `邮箱----密码----client_id----refresh_token` and the compatible `邮箱--------密码----client_id----refresh_token` variant, including invalid, duplicate, existing, and new-account classification.
 - One-click **Paste full credential and read** action in the main sidebar: it recognizes one four-part clipboard record, verifies the Microsoft mailbox identity, loads mail, and only then saves the new or updated local account.
-- Native app account profiles for switching between and locally renaming multiple Microsoft accounts.
+- Native app account profiles for switching between multiple Microsoft accounts. An account is labeled by its mailbox address as soon as one is known; a local rename overrides that and can be reverted to automatic mailbox naming at any time.
 - Built-in Microsoft device-code sign-in with an explicit authorization status and one-click copy actions for both the intended mailbox email and verification code; a newly entered or replaced refresh token is validated first, and the primary action becomes **Authorize Microsoft** only when a token is missing or the stored grant is known to require interaction.
 - Per-account operation binding and Microsoft `/me` identity verification prevent late requests or misbound tokens from displaying or saving another mailbox under the selected account.
 - Reauthorization can open the Microsoft device-login page in the system default browser or a selected Cloak Picker isolated account.
