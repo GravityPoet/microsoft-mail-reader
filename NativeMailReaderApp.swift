@@ -4445,7 +4445,7 @@ final class MailViewModel: ObservableObject {
     var shouldChooseCloakAccountBeforeSaving: Bool {
         MicrosoftAuthorizationOpenPolicy.shouldChooseCloakAccount(
             requiresInteractiveSignIn: requiresMicrosoftSignInBeforeSaving
-        )
+        ) && microsoftSignInBrowser == .cloakPicker
     }
 
     var currentCloakAccountSuggestion: String? {
