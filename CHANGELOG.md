@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Committed the credential storage mode file before clearing the source vault, so an interruption during a Keychain/local-file switch can only leave a stale duplicate instead of a mode file pointing at an already-emptied vault.
+- Wrote the local credential file through a `0600` temporary file and an atomic replace, removing the brief default-permission window that the previous write-then-chmod sequence reopened on every credential save and token rotation.
+- Kept **Advanced Settings → First authorization opening method** authoritative for the sidebar's first interactive sign-in, and added a **改用系统默认浏览器完成本次授权** action to the Cloak account selector, so a machine without Cloak Picker installed is never blocked from authorizing.
+- Ran the native logic test suite in CI ahead of the app build.
 - Added a **Copy Email** action beside **Copy Verification Code** in both Microsoft device-sign-in surfaces, with explicit clipboard feedback and guarded cleanup that never clears unrelated clipboard contents.
 - Made mailbox loading fully user-initiated: launch, foreground activation, the former 60-second timer, and account switching no longer start a read; explicit read, refresh, validation, batch-read, and smart-paste actions remain available.
 - Allowed pasted `Mail.Read`-only refresh tokens to stay on Graph without weakening account binding: message requests now target the normalized `/users/{userPrincipalName}/mailFolders/...` path, so Microsoft authorizes the exact pasted mailbox and no separate `User.Read` profile call is required.

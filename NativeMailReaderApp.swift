@@ -1453,15 +1453,43 @@ final class FileAccountCredentialVault: AccountCredentialVault {
 
     private func writeAll(_ values: [String: AccountCredentialPayload]) throws {
         do {
-            try FileManager.default.createDirectory(
+            let fileManager = FileManager.default
+            try fileManager.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(values)
-            try data.write(to: fileURL, options: .atomic)
-            try FileManager.default.setAttributes(
+            let temporaryURL = fileURL.deletingLastPathComponent()
+                .appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
+            defer { try? fileManager.removeItem(at: temporaryURL) }
+            guard fileManager.createFile(
+                atPath: temporaryURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            ) else {
+                throw AccountCredentialVaultError.localFile("无法创建安全临时文件")
+            }
+            let handle = try FileHandle(forWritingTo: temporaryURL)
+            do {
+                try handle.write(contentsOf: data)
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
+            if fileManager.fileExists(atPath: fileURL.path) {
+                try fileManager.setAttributes(
+                    [.posixPermissions: 0o600],
+                    ofItemAtPath: fileURL.path
+                )
+                _ = try fileManager.replaceItemAt(fileURL, withItemAt: temporaryURL)
+            } else {
+                try fileManager.moveItem(at: temporaryURL, to: fileURL)
+            }
+            try fileManager.setAttributes(
                 [.posixPermissions: 0o600],
                 ofItemAtPath: fileURL.path
             )
@@ -2822,8 +2850,8 @@ final class ConfigStore {
             guard verification == migratedCredentials else {
                 throw AccountCredentialVaultError.invalidData
             }
-            try sourceVault.replaceCredentials([:], accountIDs: accountIDs)
             try writeCredentialStorageMode(mode)
+            try sourceVault.replaceCredentials([:], accountIDs: accountIDs)
             credentialStorageMode = mode
             credentialVault = targetVault
         } catch {
@@ -5120,6 +5148,11 @@ final class MailViewModel: ObservableObject {
         }
     }
 
+    func saveConfigUsingSystemDefaultBrowser() {
+        microsoftSignInBrowser = .systemDefault
+        saveConfig()
+    }
+
     @discardableResult
     func startMicrosoftSignIn(
         browser: MicrosoftSignInBrowser? = nil,
@@ -6670,10 +6703,14 @@ struct SidebarView: View {
         }
         .sheet(isPresented: $showCloakAccountPicker) {
             CloakPickerAccountSelectionView(
-                suggestedAccountName: model.currentCloakAccountSuggestion
-            ) { account in
-                model.saveConfig(cloakAccountName: account.name)
-            }
+                suggestedAccountName: model.currentCloakAccountSuggestion,
+                onSelect: { account in
+                    model.saveConfig(cloakAccountName: account.name)
+                },
+                onUseSystemDefaultBrowser: {
+                    model.saveConfigUsingSystemDefaultBrowser()
+                }
+            )
         }
     }
 
@@ -6723,6 +6760,7 @@ struct CloakPickerAccountSelectionView: View {
     @Environment(\.dismiss) private var dismiss
     let suggestedAccountName: String?
     let onSelect: (CloakPickerAccount) -> Void
+    let onUseSystemDefaultBrowser: () -> Void
 
     @State private var accounts: [CloakPickerAccount] = []
     @State private var selectedAccountName: String?
@@ -6770,7 +6808,7 @@ struct CloakPickerAccountSelectionView: View {
                     ContentUnavailableView(
                         "尚无可用 Cloak 账号",
                         systemImage: "person.crop.circle.badge.plus",
-                        description: Text("先打开 Cloak Picker 创建账号，再返回刷新。")
+                        description: Text("先打开 Cloak Picker 创建账号，再返回刷新；不需要隔离账号时，也可以直接用系统默认浏览器完成本次授权。")
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if filteredAccounts.isEmpty {
@@ -6813,6 +6851,16 @@ struct CloakPickerAccountSelectionView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+
+                Button {
+                    dismiss()
+                    onUseSystemDefaultBrowser()
+                } label: {
+                    Label("改用系统默认浏览器完成本次授权", systemImage: "safari")
+                }
+                .buttonStyle(.link)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help("不使用 Cloak 隔离账号，直接在系统默认浏览器打开 Microsoft 登录页")
             }
             .padding(20)
 
@@ -6962,6 +7010,17 @@ struct AccountManagerView: View {
                 browser: .cloakPicker,
                 cloakAccountName: account.name
               ) else {
+            return
+        }
+        showCloakAccountPicker = false
+        DispatchQueue.main.async {
+            dismiss()
+        }
+    }
+
+    private func reauthorizeUsingSystemDefaultBrowser() {
+        guard let id = reauthorizationAccountID,
+              model.reauthorizeManagedAccount(id: id, browser: .systemDefault) else {
             return
         }
         showCloakAccountPicker = false
@@ -7236,7 +7295,8 @@ struct AccountManagerView: View {
         .sheet(isPresented: $showCloakAccountPicker) {
             CloakPickerAccountSelectionView(
                 suggestedAccountName: suggestedCloakAccountName,
-                onSelect: reauthorize(using:)
+                onSelect: reauthorize(using:),
+                onUseSystemDefaultBrowser: reauthorizeUsingSystemDefaultBrowser
             )
         }
         .alert("删除本机账号记录？", isPresented: $showDeleteConfirmation) {

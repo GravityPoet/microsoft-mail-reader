@@ -950,6 +950,24 @@ struct NativeMailReaderLogicTests {
             deletedFileCredential == nil,
             "本地凭据文件必须能删除指定账号凭据"
         )
+        try fileVault.replaceCredentials(
+            ["file-account": fileCredential],
+            accountIDs: ["file-account"]
+        )
+        let rewrittenFileVaultAttributes = try FileManager.default
+            .attributesOfItem(atPath: fileVaultURL.path)
+        try expect(
+            rewrittenFileVaultAttributes[.posixPermissions] as? Int == 0o600,
+            "覆盖写入本地凭据文件后权限必须继续保持 0600"
+        )
+        let fileVaultDirectoryEntries = try FileManager.default.contentsOfDirectory(
+            atPath: fileVaultURL.deletingLastPathComponent().path
+        )
+        try expect(
+            fileVaultDirectoryEntries.allSatisfy { !$0.hasSuffix(".tmp") },
+            "本地凭据文件写入不得残留明文临时文件"
+        )
+        try fileVault.replaceCredentials([:], accountIDs: ["file-account"])
 
         let defaultStorageRoot = temporaryRoot.appendingPathComponent("default-storage", isDirectory: true)
         let defaultLocalVault = TestCredentialVault()
