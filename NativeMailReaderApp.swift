@@ -3486,32 +3486,93 @@ struct IMAPClient {
     }
 
     fileprivate static func listMessages(config: IMAPConfig, top: Int, pages: Int) async throws -> IMAPLoadResult {
-        try await IMAPSessionPool.shared.listMessages(config: config, top: top, pages: pages)
+        let identity = IMAPSessionPool.sessionIdentity(for: config)
+        let session = await IMAPSessionPool.shared.session(for: identity)
+        return try await session.listMessages(config: config, top: top, pages: pages)
     }
 
 }
 
 private actor IMAPSessionPool {
     static let shared = IMAPSessionPool()
+    static let maximumRetainedSessions = 6
 
+    private var sessions: [String: IMAPSession] = [:]
+    private var identitiesByRecentUse: [String] = []
+
+    static func sessionIdentity(for config: IMAPConfig) -> String {
+        let authentication: String
+        switch config.authentication {
+        case .oauth2:
+            authentication = "oauth2"
+        case .password(let password):
+            authentication = "password:\(password.hashValue)"
+        }
+        return "\(config.server.lowercased()):\(config.port)|\(config.emailAddress.lowercased())|\(authentication)"
+    }
+
+    func session(for identity: String) -> IMAPSession {
+        identitiesByRecentUse.removeAll { $0 == identity }
+        identitiesByRecentUse.append(identity)
+
+        if let existing = sessions[identity] {
+            return existing
+        }
+
+        let created = IMAPSession()
+        sessions[identity] = created
+        while identitiesByRecentUse.count > Self.maximumRetainedSessions {
+            let evicted = identitiesByRecentUse.removeFirst()
+            sessions.removeValue(forKey: evicted)?.closeWhenIdle()
+        }
+        return created
+    }
+}
+
+/// One mailbox identity per session. State is confined to `queue`, so distinct
+/// mailboxes read in parallel while the same mailbox stays strictly serialized
+/// and can never reuse another mailbox's authenticated connection.
+private final class IMAPSession: @unchecked Sendable {
+    private let queue = DispatchQueue(
+        label: "com.evans.microsoft-mail-reader.imap-session",
+        qos: .userInitiated
+    )
     private var connection: IMAPConnection?
-    private var identity = ""
     private var selectedMailbox = ""
 
-    func listMessages(config: IMAPConfig, top: Int, pages: Int) throws -> IMAPLoadResult {
-        let key = sessionIdentity(for: config)
-        do {
-            return try performList(config: config, top: top, pages: pages, key: key)
-        } catch {
-            reset()
-            guard shouldRetry(error) else {
-                throw error
+    func listMessages(config: IMAPConfig, top: Int, pages: Int) async throws -> IMAPLoadResult {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    continuation.resume(
+                        returning: try self.listMessagesOnQueue(config: config, top: top, pages: pages)
+                    )
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-            return try performList(config: config, top: top, pages: pages, key: key)
         }
     }
 
-    private func shouldRetry(_ error: Error) -> Bool {
+    func closeWhenIdle() {
+        queue.async {
+            self.reset()
+        }
+    }
+
+    private func listMessagesOnQueue(config: IMAPConfig, top: Int, pages: Int) throws -> IMAPLoadResult {
+        do {
+            return try performList(config: config, top: top, pages: pages)
+        } catch {
+            reset()
+            guard Self.shouldRetry(error) else {
+                throw error
+            }
+            return try performList(config: config, top: top, pages: pages)
+        }
+    }
+
+    private static func shouldRetry(_ error: Error) -> Bool {
         if let mailError = error as? MailReaderError,
            case .authentication = mailError {
             return false
@@ -3519,17 +3580,16 @@ private actor IMAPSessionPool {
         return true
     }
 
-    private func performList(config: IMAPConfig, top: Int, pages: Int, key: String) throws -> IMAPLoadResult {
-        let reusedConnection = connection != nil && identity == key
+    private func performList(config: IMAPConfig, top: Int, pages: Int) throws -> IMAPLoadResult {
+        let reusedConnection = connection != nil
         let activeConnection: IMAPConnection
-        if reusedConnection, let connection {
+        if let connection {
             activeConnection = connection
         } else {
             reset()
             let newConnection = try IMAPConnection(config: config)
             try newConnection.login()
             connection = newConnection
-            identity = key
             activeConnection = newConnection
         }
 
@@ -3549,21 +3609,9 @@ private actor IMAPSessionPool {
         return IMAPLoadResult(messages: messages, reusedSession: reusedConnection)
     }
 
-    private func sessionIdentity(for config: IMAPConfig) -> String {
-        let authentication: String
-        switch config.authentication {
-        case .oauth2:
-            authentication = "oauth2"
-        case .password(let password):
-            authentication = "password:\(password.hashValue)"
-        }
-        return "\(config.server.lowercased()):\(config.port)|\(config.emailAddress.lowercased())|\(authentication)"
-    }
-
     private func reset() {
         connection?.close()
         connection = nil
-        identity = ""
         selectedMailbox = ""
     }
 }

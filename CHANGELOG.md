@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Gave each IMAP mailbox identity its own serialized session instead of one globally shared connection, so bounded batch reads across different mailboxes run in parallel rather than reconnecting and re-selecting for every account, while the same mailbox stays strictly serialized and retained sessions stay bounded.
 - Committed the credential storage mode file before clearing the source vault, so an interruption during a Keychain/local-file switch can only leave a stale duplicate instead of a mode file pointing at an already-emptied vault.
 - Wrote the local credential file through a `0600` temporary file and an atomic replace, removing the brief default-permission window that the previous write-then-chmod sequence reopened on every credential save and token rotation.
 - Kept **Advanced Settings → First authorization opening method** authoritative for the sidebar's first interactive sign-in, and added a **改用系统默认浏览器完成本次授权** action to the Cloak account selector, so a machine without Cloak Picker installed is never blocked from authorizing.
