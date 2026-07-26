@@ -6,7 +6,7 @@
 
 Microsoft Mail Reader is a local-only mailbox reader. The native macOS app automatically selects Microsoft Graph or IMAP and keeps manual overrides in Advanced Settings; the Python CLI and optional local web UI continue to use Microsoft Graph.
 
-The app only reads mail. It does not send mail, delete messages, or mark messages as read.
+The app only reads mail. It does not send mail, delete messages, or mark messages as read. The logic test suite enforces this in CI: IMAP is restricted to a read-only command allowlist, mail bodies are fetched with `BODY.PEEK` so the server never sets `\Seen`, and Graph write methods and send-mail calls are rejected outright.
 
 ## Features
 

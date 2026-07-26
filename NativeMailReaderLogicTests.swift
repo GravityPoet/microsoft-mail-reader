@@ -1352,6 +1352,74 @@ struct NativeMailReaderLogicTests {
             "复制邮箱按钮必须只调用当前授权提示的邮箱复制动作"
         )
 
+        let imapCommands = appSource
+            .components(separatedBy: "sendCommand(\"")
+            .dropFirst()
+            .map { fragment -> String in
+                let literal = fragment.components(separatedBy: "\"").first ?? ""
+                return (literal.components(separatedBy: "\\(").first ?? "")
+                    .split(separator: " ")
+                    .prefix(2)
+                    .joined(separator: " ")
+                    .uppercased()
+            }
+        try expect(
+            !imapCommands.isEmpty,
+            "必须能解析出 IMAP 命令，否则只读契约断言会静默失效"
+        )
+        let readOnlyIMAPCommands: Set<String> = [
+            "AUTHENTICATE XOAUTH2",
+            "LOGIN",
+            "LOGOUT",
+            "SELECT",
+            "UID SEARCH",
+            "UID FETCH"
+        ]
+        let writeIMAPCommands = imapCommands.filter { !readOnlyIMAPCommands.contains($0) }
+        try expect(
+            writeIMAPCommands.isEmpty,
+            "IMAP 只允许只读命令，不得发送写命令: \(writeIMAPCommands)"
+        )
+        try expect(
+            appSource.components(separatedBy: "BODY.PEEK[").count - 1 > 0,
+            "IMAP 取信必须使用 BODY.PEEK"
+        )
+        try expect(
+            appSource.components(separatedBy: "BODY[").count - 1 == 0,
+            "IMAP 取信不得使用裸 BODY[，它会在服务器上把邮件隐式标记为已读"
+        )
+        for writeMethod in ["DELETE", "PATCH", "PUT"] {
+            try expect(
+                !appSource.contains("httpMethod = \"\(writeMethod)\""),
+                "Graph 请求不得使用写方法 \(writeMethod)"
+            )
+        }
+        try expect(
+            !appSource.contains("sendMail"),
+            "应用不得调用 Graph 发信接口"
+        )
+
+        let sessionIdentitySource = (
+            appSource
+                .components(separatedBy: "static func sessionIdentity(for config: IMAPConfig) -> String")
+                .dropFirst()
+                .first ?? ""
+        )
+        .components(separatedBy: "\n    }")
+        .first ?? ""
+        try expect(
+            sessionIdentitySource.contains("config.emailAddress.lowercased()"),
+            "IMAP 会话身份必须包含邮箱地址，否则不同账号可能复用同一条已认证连接"
+        )
+        try expect(
+            sessionIdentitySource.contains("config.server.lowercased()"),
+            "IMAP 会话身份必须包含服务器地址"
+        )
+        try expect(
+            sessionIdentitySource.contains("config.port"),
+            "IMAP 会话身份必须包含端口"
+        )
+
         print("NativeMailReaderLogicTests: \(passed) passed")
     }
 

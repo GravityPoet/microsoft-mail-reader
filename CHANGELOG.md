@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Turned the read-only promise into an enforced contract: the logic suite now rejects any IMAP command outside the read-only allowlist, a bare `BODY[` fetch that would silently flag server messages as read, a Graph `DELETE`/`PATCH`/`PUT` request, a send-mail call, and an IMAP session identity that omits the mailbox address.
 - Split the single 8,400-line native source file into ten focused files along existing type boundaries, and taught the build script, CI, and the manual-refresh source assertions to cover every application source file instead of one hard-coded path.
 - Gave each IMAP mailbox identity its own serialized session instead of one globally shared connection, so bounded batch reads across different mailboxes run in parallel rather than reconnecting and re-selecting for every account, while the same mailbox stays strictly serialized and retained sessions stay bounded.
 - Committed the credential storage mode file before clearing the source vault, so an interruption during a Keychain/local-file switch can only leave a stale duplicate instead of a mode file pointing at an already-emptied vault.
